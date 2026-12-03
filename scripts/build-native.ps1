@@ -1,0 +1,9 @@
+$ErrorActionPreference = 'Stop'
+$root = Split-Path $PSScriptRoot
+$csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+$out = Join-Path $root 'tools'
+New-Item -ItemType Directory -Force -Path $out | Out-Null
+& $csc /nologo /optimize /target:exe "/out:$out\sys-telemetry.exe" /r:System.Management.dll /r:System.Web.Extensions.dll (Join-Path $root 'native\SysTelemetry.cs')
+if ($LASTEXITCODE) { exit $LASTEXITCODE }
+& $csc /nologo /optimize /target:exe "/out:$out\everything-ipc.exe" /r:System.Windows.Forms.dll /r:System.Web.Extensions.dll (Join-Path $root 'native\EverythingIpc.cs')
+exit $LASTEXITCODE

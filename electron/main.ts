@@ -1,0 +1,398 @@
+import { Workbench } from './services/workbench'
+import { previewLocalFile } from './services/filePreview'
+import { killProcessByPid, listListeningPorts } from './services/portInspector'
+import { tabs, tabEnabled, summary, type Mode, type Tab, type Command } from '../src/shared/studio'
+import { app, BrowserWindow, globalShortcut, ipcMain, Menu, nativeImage, Notification, powerMonitor, screen, Tray } from 'electron'
+import { randomUUID } from 'node:crypto'
+import { join } from 'node:path'
+import type { Action, Snapshot } from '../src/shared/model'
+import { applyAction } from '../src/shared/state'
+import { dayKey, pendingReminder, timing } from '../src/shared/time'
+import { LocalStore } from './storage'
+import { loginEnabled, setLogin } from './login'
+
+const WINDOWS_APP_ID = app.isPackaged ? 'studio.until23.community' : 'studio.until23.community.dev'
+if (process.platform === 'win32') app.setAppUserModelId(WINDOWS_APP_ID)
+
+const FULL = { width: 440, height: 600 }, MINI = { width: 226, height: 56 }, STUDIO = { width: 1203, height: 733 }
+let win: BrowserWindow, tray: Tray, store: LocalStore
+let mini = false
+let bench: Workbench, prior: Mode = 'studio', quitting = false
+let saveTimer: NodeJS.Timeout | undefined, publishTimer: NodeJS.Timeout | undefined
+let morphing = false
+let lastTooltip = ''
+let dragOrigin: { cursor: Electron.Point; bounds: Electron.Rectangle } | undefined
+const resources = (name: string) => join(app.isPackaged ? join(process.resourcesPath, 'icons') : join(app.getAppPath(), 'build'), name)
+const snapshot = (): Snapshot => ({
+  studio: bench.state,
+  data: store.data,
+  mini,
+  platform: process.platform,
+  maximized: !!win && !win.isDestroyed() && win.isMaximized(),
+  fullscreen: !!win && !win.isDestroyed() && win.isFullScreen()
+})
+
+function broadcast(immediate = false) {
+  if (quitting || !win || win.isDestroyed()) return
+  if (immediate) {
+    clearTimeout(publishTimer)
+    publishTimer = undefined
+    win.webContents.send('until:update', snapshot())
+    return
+  }
+  if (!publishTimer) {
+    publishTimer = setTimeout(() => {
+      publishTimer = undefined
+      if (!quitting && win && !win.isDestroyed()) win.webContents.send('until:update', snapshot())
+    }, 24)
+  }
+}
+
+function wake(now = Date.now()) {
+  const key = dayKey(now)
+  if (store.data.days[key]) return
+  store.save({ ...store.data, days: { ...store.data.days, [key]: { wake: now, goals: [] } } })
+  broadcast()
+}
+
+function onScreen(bounds: Electron.Rectangle) {
+  const a = screen.getDisplayMatching(bounds).workArea
+  return {
+    ...bounds,
+    x: Math.max(a.x, Math.min(a.x + a.width - bounds.width, bounds.x)),
+    y: Math.max(a.y, Math.min(a.y + a.height - bounds.height, bounds.y))
+  }
+}
+
+function remember() {
+  if (!bench || !win || win.isDestroyed() || morphing || win.isMinimized() || win.isMaximized() || win.isFullScreen()) return
+  bench.prefs.bounds[bench.mode] = win.getBounds()
+  clearTimeout(saveTimer)
+  saveTimer = setTimeout(() => bench.prefs.write(), 350)
+}
+
+function anchoredBounds(fromMode: Mode, toMode: Mode, before: Electron.Rectangle): Electron.Rectangle {
+  const saved = bench.prefs.bounds[toMode]
+  const area = screen.getDisplayMatching(before).workArea
+  const width = toMode === 'focus'
+    ? Math.max(360, Math.min(area.width, saved?.width ?? FULL.width))
+    : toMode === 'mini'
+      ? MINI.width
+      : Math.max(780, Math.min(area.width, saved?.width ?? STUDIO.width))
+  const height = toMode === 'focus'
+    ? Math.max(480, Math.min(area.height, saved?.height ?? FULL.height))
+    : toMode === 'mini'
+      ? MINI.height
+      : Math.max(520, Math.min(area.height, saved?.height ?? STUDIO.height))
+
+  // Mini capsule remembers its dedicated corner if the user dragged it somewhere;
+  // otherwise dock cleanly to the top-center of the current window.
+  if (toMode === 'mini') {
+    if (saved) return onScreen({ x: saved.x, y: saved.y, width, height })
+    return onScreen({
+      x: before.x + Math.round((before.width - width) / 2),
+      y: before.y,
+      width,
+      height
+    })
+  }
+
+  // Returning from Mini expands smoothly around the capsule's current center (or last Focus/Studio bounds if nearby).
+  if (fromMode === 'mini') {
+    const base = saved ?? {
+      x: before.x + Math.round((before.width - width) / 2),
+      y: before.y,
+      width,
+      height
+    }
+    return onScreen({ x: base.x, y: base.y, width, height })
+  }
+
+  // Focus <-> Studio: keep the left clock edge anchored so Studio unfolds cleanly
+  // to the right like a precision drawer, and folds cleanly back into the clock card.
+  return onScreen({
+    x: before.x,
+    y: before.y + Math.round((before.height - height) / 2),
+    width,
+    height
+  })
+}
+
+function changeMode(mode: Mode) {
+  if (mode === bench.mode) {
+    broadcast(true)
+    return
+  }
+  clearTimeout(saveTimer)
+  const fromMode = bench.mode
+  const expanded = win.isMaximized() || win.isFullScreen()
+  const before = win.getBounds()
+  if (!expanded) bench.prefs.bounds[fromMode] = before
+
+  if (mode === 'mini') prior = fromMode
+  mini = mode === 'mini'
+  bench.mode = mode
+
+  // Keep user's maximized or fullscreen window intact when switching between Focus and Studio
+  if (expanded && mode !== 'mini') {
+    win.setMinimumSize(mode === 'studio' ? 780 : 360, mode === 'studio' ? 520 : 480)
+    win.setResizable(true)
+    win.setMaximizable(true)
+    win.setFullScreenable(true)
+    bench.syncActivity()
+    broadcast(true)
+    return
+  }
+
+  const dest = anchoredBounds(fromMode, mode, before)
+  morphing = true
+  try {
+    if (mode === 'mini') {
+      if (win.isFullScreen()) win.setFullScreen(false)
+      if (win.isMaximized()) win.unmaximize()
+    }
+    win.setResizable(true)
+    win.setMaximizable(true)
+    win.setFullScreenable(true)
+    win.setMinimumSize(1, 1)
+    win.setMaximumSize(0, 0)
+    win.setAlwaysOnTop(mini || store.data.settings.pinned)
+    win.setBounds(dest, false)
+    if (mode === 'studio') {
+      win.setMinimumSize(780, 520)
+    } else if (mode === 'focus') {
+      win.setMinimumSize(360, 480)
+    } else if (mode === 'mini') {
+      win.setMinimumSize(MINI.width, MINI.height)
+      win.setMaximumSize(MINI.width, MINI.height)
+      win.setMaximizable(false)
+      win.setFullScreenable(false)
+      win.setResizable(false)
+    }
+  } finally {
+    morphing = false
+  }
+  bench.syncActivity()
+  broadcast(true)
+  remember()
+}
+
+function setMini(value: boolean) { changeMode(value ? 'mini' : mini ? prior : bench.mode) }
+
+function navigate(tab: Tab, expand = false, forceFocus = false) {
+  if (!tabEnabled(tab, bench.prefs.config.aiEnabled)) return
+  bench.navigation++
+  bench.tab = tab
+  const nextMode: Mode = forceFocus
+    ? 'focus'
+    : expand
+      ? 'studio'
+      : tab !== 'today'
+        ? 'studio'
+        : bench.mode === 'studio' && bench.prefs.config.stayStudio
+          ? 'studio'
+          : 'focus'
+  changeMode(nextMode)
+  reveal()
+}
+
+function reveal(full = false) {
+  if (!win || win.isDestroyed()) return
+  if (full) setMini(false)
+  wake()
+  if (win.isMinimized()) win.restore()
+  win.show()
+  win.focus()
+}
+
+function tick() {
+  if (!win || win.isDestroyed()) return
+  const now = Date.now()
+  const key = dayKey(now)
+  if (win.isVisible()) wake(now)
+  const { settings, days, reminders } = store.data
+  const t = timing(now, settings, days[key])
+  const tip = 'Until 23 · ' + (t.over ? '超时 ' : '剩 ') + t.display + (bench.prefs.config.aiEnabled ? ' · ' + summary(bench.quota.state.rows, now).label : '')
+  if (tip !== lastTooltip) {
+    lastTooltip = tip
+    tray.setToolTip(tip)
+  }
+  if (!Notification.isSupported()) return
+  const due = pendingReminder(now, store.data)
+  if (!due) return
+  const body = due.minutes === 0 ? '夜深了，今天就到这里吧。' : due.minutes === 30
+    ? '还剩半小时，可以慢慢收尾了。' : '还剩两小时，留一点时间给自己。'
+  const note = new Notification({ title: 'Until 23 · 今日余额', body, silent: true, icon: resources('icon.png') })
+  note.on('click', () => reveal(true))
+  note.show()
+  store.save({ ...store.data, reminders: { ...reminders, [due.key]: [...(reminders[due.key] ?? []), due.id] } })
+}
+
+function attachIpc(updateTray: () => void) {
+  const trusted = (event: Electron.IpcMainEvent | Electron.IpcMainInvokeEvent) =>
+    event.sender === win.webContents && event.senderFrame === win.webContents.mainFrame
+  const check = (e: Electron.IpcMainInvokeEvent) => { if (!trusted(e)) throw Error('无效的窗口。') }
+  ipcMain.handle('until:studio', async (e, c: Command) => {
+    check(e)
+    await bench.command(c)
+    if (c.type === 'config' && 'aiEnabled' in c.patch) updateTray()
+  })
+  ipcMain.handle('until:read', e => { check(e); return snapshot() })
+  ipcMain.handle('until:act', (e, action: Action) => {
+    check(e)
+    const previous = store.data.settings
+    const next = applyAction(store.data, action, Date.now(), randomUUID)
+    const loginChanged = previous.autoStart !== next.settings.autoStart
+    if (loginChanged) {
+      setLogin(next.settings.autoStart)
+      next.settings.autoStart = loginEnabled()
+      if (next.settings.autoStart === previous.autoStart) throw Error('系统未更改此登录项，请检查系统登录项设置。')
+    }
+    try { store.save(next) } catch (err) { if (loginChanged) setLogin(previous.autoStart); throw err }
+    win.setAlwaysOnTop(mini || next.settings.pinned)
+    if (process.platform !== 'linux') win.setOpacity(next.settings.opacity)
+    broadcast(true)
+    tick()
+  })
+  ipcMain.handle('until:mini', (e, value: boolean) => { check(e); setMini(value === true) })
+  ipcMain.handle('until:minimize', e => { check(e); win.minimize() })
+  ipcMain.handle('until:maximize', e => {
+    check(e)
+    if (mini) setMini(false)
+    if (win.isFullScreen()) {
+      win.setFullScreen(false)
+      return
+    }
+    if (win.isMaximized()) win.unmaximize()
+    else win.maximize()
+  })
+  ipcMain.handle('until:fullscreen', e => {
+    check(e)
+    if (mini) setMini(false)
+    win.setFullScreen(!win.isFullScreen())
+  })
+  ipcMain.handle('until:close', e => { check(e); win.close() })
+  ipcMain.handle('until:preview', (e, target: string) => { check(e); return previewLocalFile(target) })
+  ipcMain.handle('until:ports', e => { check(e); return listListeningPorts() })
+  ipcMain.handle('until:killPid', (e, pid: number) => { check(e); return killProcessByPid(pid) })
+  ipcMain.handle('until:agent', (e, prompt: string) => { check(e); return bench.runAgent(prompt, store.data) })
+  ipcMain.on('until:drag', (e, stage: string) => {
+    if (!trusted(e) || !mini) return
+    if (stage === 'start') {
+      const b = win.getBounds()
+      dragOrigin = { cursor: screen.getCursorScreenPoint(), bounds: { x: b.x, y: b.y, width: MINI.width, height: MINI.height } }
+    }
+    if (stage === 'end') { dragOrigin = undefined; remember() }
+    if (stage === 'move' && dragOrigin) {
+      const at = screen.getCursorScreenPoint(), { bounds, cursor } = dragOrigin
+      const dest = onScreen({ x: bounds.x + at.x - cursor.x, y: bounds.y + at.y - cursor.y, width: MINI.width, height: MINI.height })
+      // Use explicit setBounds with fixed MINI dimensions to prevent Windows high-DPI setPosition size drift
+      win.setBounds({ x: dest.x, y: dest.y, width: MINI.width, height: MINI.height }, false)
+    }
+  })
+}
+
+async function start() {
+  store = new LocalStore(app.getPath('userData'))
+  store.data.settings.autoStart = loginEnabled()
+  bench = new Workbench(() => win, navigate, () => broadcast(false))
+  wake()
+  const winIcon = process.platform === 'win32' ? resources('icon.ico') : resources('icon.png')
+  const initStudio = bench.prefs.bounds.studio
+    ? onScreen({
+      x: bench.prefs.bounds.studio.x,
+      y: bench.prefs.bounds.studio.y,
+      width: Math.max(780, bench.prefs.bounds.studio.width),
+      height: Math.max(520, bench.prefs.bounds.studio.height)
+    })
+    : STUDIO
+  win = new BrowserWindow({
+    ...initStudio,
+    minWidth: 780, minHeight: 520,
+    title: 'Until 23', frame: false, transparent: true, show: false,
+    backgroundColor: '#00000000', resizable: true, maximizable: true, fullscreenable: true,
+    roundedCorners: true, hasShadow: true, icon: winIcon,
+    alwaysOnTop: store.data.settings.pinned,
+    webPreferences: { preload: join(__dirname, '../preload/index.js'), sandbox: true, contextIsolation: true, nodeIntegration: false }
+  })
+  if (process.platform === 'win32') {
+    win.setIcon(winIcon)
+    if (app.isPackaged) {
+      win.setAppDetails({
+        appId: WINDOWS_APP_ID,
+        appIconPath: process.execPath,
+        appIconIndex: 0,
+        relaunchCommand: `"${process.execPath}"`,
+        relaunchDisplayName: app.getName()
+      })
+    }
+  }
+  if (process.platform !== 'linux') win.setOpacity(store.data.settings.opacity)
+  win.removeMenu()
+  win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
+  win.webContents.on('will-navigate', e => e.preventDefault())
+  if (app.isPackaged) win.webContents.session.webRequest.onHeadersReceived((details, callback) => {
+    callback({
+      responseHeaders: {
+        ...details.responseHeaders,
+        'Content-Security-Policy': ["default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'none'; object-src 'none'; base-uri 'none'"]
+      }
+    })
+  })
+  win.once('ready-to-show', () => win.show())
+  win.on('move', remember); win.on('resize', remember)
+  win.on('maximize', () => broadcast(true))
+  win.on('unmaximize', () => broadcast(true))
+  win.on('enter-full-screen', () => broadcast(true))
+  win.on('leave-full-screen', () => broadcast(true))
+  win.on('close', event => {
+    if (!quitting && bench.prefs.config.tray) { event.preventDefault(); win.hide() }
+    else if (!quitting) app.quit()
+  })
+  win.on('show', () => { wake(); bench.setVisible(true) })
+  win.on('restore', () => { wake(); bench.setVisible(true) })
+  win.on('hide', () => bench.setVisible(false))
+  win.on('minimize', () => bench.setVisible(false))
+  const icon = process.platform === 'darwin' ? nativeImage.createFromPath(resources('trayTemplate.png'))
+    : process.platform === 'win32' ? resources('icon.ico') : nativeImage.createFromPath(resources('icon.png')).resize({ width: 24 })
+  tray = new Tray(icon)
+  const updateTray = () => tray.setContextMenu(Menu.buildFromTemplate([
+    { label: '呼出指令浮岛 (Alt+Space)', click: () => summonPalette() },
+    { type: 'separator' },
+    ...(Object.keys(tabs) as Tab[]).filter(tab => tabEnabled(tab, bench.prefs.config.aiEnabled)).map(tab => ({ label: '打开' + tabs[tab], click: () => navigate(tab) })),
+    ...(bench.prefs.config.aiEnabled ? [{ label: '立即刷新额度', click: () => void bench.quota.refresh() }] : []),
+    { label: '切换迷你模式', click: () => { setMini(!mini); reveal() } },
+    { type: 'separator' }, { label: '退出 Until 23', click: () => app.quit() }
+  ]))
+  updateTray()
+  tray.on('click', () => reveal())
+  attachIpc(updateTray)
+  const summonPalette = () => {
+    if (!win || win.isDestroyed()) return
+    if (mini) setMini(false)
+    reveal()
+    win.webContents.send('until:palette')
+  }
+  try {
+    if (!globalShortcut.register('Alt+Space', summonPalette)) {
+      globalShortcut.register('CommandOrControl+Shift+Space', summonPalette)
+    }
+  } catch { /* ignore shortcut conflict */ }
+  bench.start()
+  tick()
+  const timer = setInterval(tick, 1000)
+  powerMonitor.on('resume', () => { tick(); broadcast(true); if (bench.prefs.config.aiEnabled) void bench.quota.refresh() })
+  app.on('before-quit', () => { if (quitting) return; quitting = true; remember(); clearTimeout(saveTimer); clearTimeout(publishTimer); bench.prefs.write(); bench.close() })
+  app.on('will-quit', () => { globalShortcut.unregisterAll(); clearInterval(timer); tray.destroy() })
+  const devUrl = process.env.ELECTRON_RENDERER_URL
+  if (!app.isPackaged && devUrl) await win.loadURL(devUrl)
+  else await win.loadFile(join(__dirname, '../renderer/index.html'))
+}
+
+if (!app.requestSingleInstanceLock()) app.quit()
+else {
+  app.on('second-instance', () => reveal(true))
+  app.on('activate', () => reveal(true))
+  app.on('window-all-closed', () => app.quit())
+  app.whenReady().then(start).catch(err => { console.error(err); app.quit() })
+}
