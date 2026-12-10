@@ -363,30 +363,62 @@ button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-vis
   width:100%;
   height:100%;
   display:block;
-  transform:translate3d(calc(var(--px,0px) * .22),calc(var(--py,0px) * .22),0);
+  transform:translate3d(calc(var(--px,0px) * .28),calc(var(--py,0px) * .28),0);
   transition:transform .8s cubic-bezier(.22,1,.36,1);
-  mask-image:linear-gradient(180deg,#000 0%,#000 30%,transparent 72%);
+  mask-image:linear-gradient(180deg,#000 0%,#000 54%,transparent 86%);
 }
-.obs-cloud,.obs-afterglow,.obs-ray{position:absolute;pointer-events:none}
-.obs-cloud{
-  inset:40% -8% 0;
-  background:radial-gradient(ellipse 52% 27% at 51% 57%,color-mix(in srgb,var(--arc-mid) 13%,transparent),transparent);
-  animation:obsMist 32s ease-in-out infinite alternate;
+.obs-horizon-glow,.obs-afterglow,.obs-ray,.obs-hearth{position:absolute;pointer-events:none}
+/* Atmospheric ridge alpenglow aligned to real solar azimuth */
+.obs-horizon-glow{
+  inset:28% -8% -4%;
+  background:radial-gradient(ellipse 64% 38% at var(--sun-x,52%) 72%,color-mix(in srgb,var(--accent) 18%,transparent) 0%,color-mix(in srgb,var(--sky) 24%,transparent) 48%,transparent 78%);
+  opacity:.72;
+  transition:background .9s ease;
+  animation:obsGlowBreath 14s ease-in-out infinite alternate;
 }
-.obs-sky.is-morning .obs-cloud{opacity:.82}
-.obs-sky.is-night .obs-cloud,.obs-sky.is-rest .obs-cloud{opacity:.45}
-@keyframes obsMist{
-  from{transform:translate3d(-2.5%,1%,0)}
-  to{transform:translate3d(2.5%,-1%,0)}
+.obs-sky.is-night .obs-horizon-glow,.obs-sky.is-rest .obs-horizon-glow{
+  background:radial-gradient(ellipse 68% 36% at var(--sun-x,52%) 78%,color-mix(in srgb,var(--info) 16%,transparent) 0%,color-mix(in srgb,var(--accent) 8%,transparent) 45%,transparent 76%);
+  opacity:.65;
 }
+@keyframes obsGlowBreath{
+  0%{opacity:.58;transform:scale(.98)}
+  100%{opacity:.88;transform:scale(1.03)}
+}
+
+/* Afternoon twin volumetric sunbeams aligned to real solar azimuth */
 .obs-ray{
-  inset:-18% 31% 13% 4%;
-  background:radial-gradient(ellipse 14% 65% at 50% 24%,color-mix(in srgb,var(--arc-mid) 12%,transparent),transparent);
+  inset:-24% 8% 8% 8%;
+  background:radial-gradient(ellipse 13% 68% at var(--sun-x,50%) 22%,color-mix(in srgb,var(--arc-mid) 16%,transparent),transparent 74%);
   transform:rotate(-23deg);
+  transition:background .8s ease;
 }
+.obs-ray.r1{animation:obsRayShift 11s ease-in-out infinite alternate}
+.obs-ray.r2{
+  inset:-20% 2% 12% 24%;
+  opacity:.65;
+  transform:rotate(-19deg);
+  animation:obsRayShift 15s ease-in-out infinite alternate-reverse;
+}
+@keyframes obsRayShift{
+  0%{opacity:.32;filter:blur(10px)}
+  100%{opacity:.78;filter:blur(14px)}
+}
+
 .obs-afterglow{
-  inset:26% -8% 0;
-  background:radial-gradient(ellipse 56% 26% at 52% 62%,color-mix(in srgb,var(--arc-end) 16%,transparent),transparent);
+  inset:24% -8% 0;
+  background:radial-gradient(ellipse 58% 28% at var(--sun-x,52%) 62%,color-mix(in srgb,var(--arc-end) 22%,transparent),color-mix(in srgb,var(--warn) 10%,transparent) 46%,transparent 76%);
+  transition:background .8s ease;
+  animation:obsGlowBreath 10s ease-in-out infinite alternate;
+}
+.obs-hearth{
+  inset:54% -6% -8% -6%;
+  background:radial-gradient(ellipse 62% 48% at 50% 96%,color-mix(in srgb,var(--warn) 30%,transparent) 0%,transparent 72%);
+  opacity:var(--hearth-op,.25);
+  animation:obsHearth 4.4s ease-in-out infinite alternate;
+}
+@keyframes obsHearth{
+  0%{opacity:calc(var(--hearth-op,.25) * .72);transform:scaleY(.96)}
+  100%{opacity:var(--hearth-op,.25);transform:scaleY(1.04)}
 }
 
 .masthead{
@@ -435,12 +467,99 @@ h1{font-size:var(--fs-display);line-height:1.22;font-weight:600;letter-spacing:.
   height:calc(100% + 36px);
   pointer-events:none;
 }
+/* Domed Anti-Reflective Sapphire Watch-Crystal Optics (curved AR sheen + rotating bevel rim) */
+.dial-crystal{
+  position:absolute;
+  left:50%;
+  top:51.1%;
+  width:79.7%;
+  aspect-ratio:1;
+  transform:translate(-50%,-50%);
+  border-radius:50%;
+  pointer-events:none;
+  overflow:hidden;
+  opacity:var(--glint-op,0);
+  transition:opacity .5s cubic-bezier(.22,1,.36,1);
+}
+.dial-crystal-sheen{
+  position:absolute;
+  inset:-35%;
+  background:linear-gradient(
+    126deg,
+    transparent 34%,
+    rgba(148,192,255,.065) 43%,
+    color-mix(in srgb,var(--tip) 15%,transparent) 49.5%,
+    rgba(148,192,255,.055) 55%,
+    transparent 64%
+  );
+  transform:translate3d(var(--glint-shift,0%),calc(var(--glint-shift,0%) * .55),0);
+  transition:transform .42s cubic-bezier(.22,1,.36,1);
+}
+.dial-crystal-rim{
+  position:absolute;
+  inset:0;
+  border-radius:50%;
+  padding:1.4px;
+  background:conic-gradient(
+    from calc(var(--glint-deg,0deg) - 42deg),
+    transparent 0deg,
+    rgba(155,198,255,.28) 22deg,
+    color-mix(in srgb,var(--tip) 62%,transparent) 42deg,
+    rgba(155,198,255,.24) 62deg,
+    transparent 92deg,
+    transparent 360deg
+  );
+  -webkit-mask:linear-gradient(#000 0 0) content-box,linear-gradient(#000 0 0);
+  -webkit-mask-composite:xor;
+  mask:linear-gradient(#000 0 0) content-box,linear-gradient(#000 0 0);
+  mask-composite:exclude;
+  opacity:.85;
+}
+:is([data-skin=morning],[data-skin=day],[data-skin=paper]) .dial-crystal-sheen{
+  background:linear-gradient(
+    126deg,
+    transparent 33%,
+    rgba(90,148,210,.08) 43%,
+    rgba(255,255,255,.26) 49.5%,
+    rgba(90,148,210,.06) 55%,
+    transparent 65%
+  );
+}
+:is([data-skin=morning],[data-skin=day],[data-skin=paper]) .dial-crystal-rim{opacity:.72}
+
 .dial-orbit-outer{
   fill:none;
   stroke:var(--tick);
   stroke-width:.6;
   stroke-dasharray:1.5 9;
-  opacity:.26;
+  opacity:.28;
+}
+.dial-cardinal{
+  fill:var(--accent);
+  opacity:.42;
+}
+.dial-minute-track{
+  fill:none;
+  stroke:var(--tick);
+  stroke-width:.55;
+  opacity:.24;
+}
+.dial-min-tick{
+  stroke:var(--tick);
+  stroke-width:.6;
+  opacity:.45;
+}
+.dial-min-tick.major{
+  stroke:var(--tick-lit);
+  stroke-width:.85;
+  opacity:.65;
+}
+.dial-focus-track{
+  fill:none;
+  stroke:var(--tick);
+  stroke-width:.55;
+  stroke-dasharray:1.2 4;
+  opacity:.28;
 }
 
 .dial-tick-cur{opacity:.9}
@@ -515,9 +634,9 @@ h1{font-size:var(--fs-display);line-height:1.22;font-weight:600;letter-spacing:.
 }
 
 @media (prefers-reduced-motion:reduce){
-  .obs-cloud,.obs-ray,.obs-afterglow,
+  .obs-horizon-glow,.obs-ray,.obs-afterglow,.obs-hearth,
   .dial-tip-halo,.dial-arc-flow,.digit-char{animation:none!important}
-  .observatory .landscape,.obs-trails-canvas{transform:none!important;transition:none!important}
+  .observatory .landscape,.obs-trails-canvas,.dial-crystal-sheen{transform:none!important;transition:none!important}
 }
 .scale-label{text-anchor:middle;font-size:var(--fs-caption);letter-spacing:.06em;fill:var(--muted);font-weight:500}
 .dial-readout{

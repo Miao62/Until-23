@@ -2,6 +2,8 @@ import { defaultLocation } from './astroLocation'
 import { GEMINI_LOGO_SVG, CLAUDE_LOGO_SVG, CHATGPT_LOGO_SVG } from './brands'
 import type { MacroState } from './macro'
 import type { FedMacroState } from './fed'
+import type { TokenUsageState } from './tokenUsage'
+import type { CodexAccountsState } from './codexAccounts'
 
 export const tabs = {
   today: '今日',
@@ -241,6 +243,7 @@ export interface TelemetrySample {
 
 export interface TelemetryState {
   active: boolean
+  revision?: number
   current: TelemetrySample | null
   history: {
     cpu: number[]
@@ -288,6 +291,7 @@ export const studioDefaults = {
   tray: true,
   stayStudio: true,
   redUp: true, // true = 红涨绿跌 (CN), false = 绿涨红跌 (Global)
+  openingAnimations: true,
   interval: 2,
   agy: '',
   codex: '',
@@ -323,6 +327,8 @@ export interface Studio {
   mode: Mode
   config: Config
   quota: Quota
+  codexAccounts: CodexAccountsState
+  usage: TokenUsageState
   room: Room
   market: MarketState
   macro: MacroState
@@ -338,7 +344,9 @@ export type Command =
   | { type: 'readCpuTemperature' }
   | { type: 'tab'; tab: Tab; expand?: boolean; focus?: boolean }
   | { type: 'config'; patch: Partial<Config> }
-  | { type: 'refresh' | 'claudeLogin' | 'claudeLogout' | 'pause' | 'resume' | 'new' | 'marketRefresh' | 'macroRefresh' | 'fedRefresh' | 'searchStartEverything' | 'clipClear' | 'portfolioRefresh' | 'portfolioImportCsv' }
+  | { type: 'refresh' | 'usageRefresh' | 'codexAccountsRefresh' | 'codexAccountsImport' | 'codexAccountAdd' | 'claudeLogin' | 'claudeLogout' | 'pause' | 'resume' | 'new' | 'marketRefresh' | 'macroRefresh' | 'fedRefresh' | 'searchStartEverything' | 'clipClear' | 'portfolioRefresh' | 'portfolioImportCsv' }
+  | { type: 'codexAccountSwitch' | 'codexAccountRemove'; id: string }
+  | { type: 'codexAutoRestart'; enabled: boolean }
   | { type: 'send'; text: string }
   | { type: 'export'; format: 'pdf' | 'md' | 'txt' }
   | { type: 'open'; target: 'export' | 'folder' }

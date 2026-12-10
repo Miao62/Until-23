@@ -4,6 +4,8 @@ import { tabs, tabEnabled, type Command, type Studio, type Mode, type Tab } from
 import { Preferences } from './preferences'
 import { discover } from './cliDiscovery'
 import { QuotaService } from './quotaService'
+import { CodexAccountService } from './codexAccountService'
+import { TokenUsageService } from './tokenUsageService'
 import { RoundtableService } from './roundtableService'
 import { MarketService } from './marketService'
 import { MacroService } from './macroService'
@@ -29,6 +31,8 @@ export class Workbench {
   private paths = () => this.cli
   private toolsDir = join(app.isPackaged ? process.resourcesPath : app.getAppPath(), 'tools')
   quota: QuotaService
+  codexAccounts: CodexAccountService
+  usage: TokenUsageService
   room: RoundtableService
   market: MarketService
   macro: MacroService
@@ -41,6 +45,28 @@ export class Workbench {
   private version = 0
   private closed = false
 
+  private makeCodexAccounts(dataDir: string, autoSync: boolean) {
+    return new CodexAccountService(
+      dataDir,
+      () => this.discovery(),
+      this.changed,
+      () => {
+        const active = this.codexAccounts.state.accounts.find(a => a.id === this.codexAccounts.state.activeId)
+        if (active && (active.five || active.week)) {
+          this.quota.state.rows[2] = {
+            ...(active.five ? { five: active.five } : {}),
+            ...(active.week ? { week: active.week } : {}),
+            ...(active.plan ? { plan: active.plan } : {}),
+            at: active.at ?? Date.now()
+          }
+          this.changed()
+        }
+        if (this.config().aiEnabled) void this.quota.refresh()
+      },
+      autoSync
+    )
+  }
+
   constructor(
     private window: () => BrowserWindow,
     private navigate: (tab: Tab, expand?: boolean, focus?: boolean) => void,
@@ -48,6 +74,8 @@ export class Workbench {
   ) {
     const dataDir = app.getPath('userData')
     this.quota = new QuotaService(this.config, () => this.discovery(), changed)
+    this.codexAccounts = this.makeCodexAccounts(dataDir, this.config().aiEnabled)
+    this.usage = new TokenUsageService(dataDir, changed)
     this.room = new RoundtableService(this.config, this.paths, changed, join(dataDir, 'roundtable'))
     this.market = new MarketService(changed, dataDir)
     this.macro = new MacroService(changed)
@@ -67,6 +95,8 @@ export class Workbench {
       cli: this.cli,
       config: this.config(),
       quota: this.quota.state,
+      codexAccounts: this.codexAccounts.state,
+      usage: this.usage.state,
       room: this.room.state,
       market: this.market.state,
       macro: this.macro.state,
@@ -93,6 +123,10 @@ export class Workbench {
     this.portfolio.setActive(inStudio && this.tab === 'market')
     this.telemetry.setActive(inStudio && this.tab === 'system')
     if (inStudio && this.tab === 'search') this.search.ensureReady()
+    if (inStudio && this.tab === 'quota' && this.config().aiEnabled) {
+      if (!this.usage.state.busy && Date.now() - this.usage.state.updatedAt > 60_000) void this.usage.refresh()
+      if (!this.codexAccounts.state.busy && Date.now() - this.codexAccounts.state.updatedAt > 90_000) void this.codexAccounts.refresh(false)
+    }
   }
 
   setVisible(visible: boolean) {
@@ -101,7 +135,11 @@ export class Workbench {
   }
 
   start() {
-    if (this.config().aiEnabled) void this.quota.refresh()
+    if (this.config().aiEnabled) {
+      void this.quota.refresh()
+      void this.codexAccounts.refresh(false)
+      void this.usage.refresh()
+    }
     void this.market.refresh()
     void this.macro.refresh()
     this.fed.start()
@@ -111,7 +149,7 @@ export class Workbench {
   }
 
   async command(c: Command) {
-    if (!this.config().aiEnabled && ['refresh', 'send', 'resume', 'export', 'new', 'pause'].includes(c.type)) throw Error('请先在设置中连接 AI')
+    if (!this.config().aiEnabled && ['refresh', 'usageRefresh', 'codexAccountsRefresh', 'codexAccountsImport', 'codexAccountAdd', 'codexAccountSwitch', 'codexAccountRemove', 'codexAutoRestart', 'send', 'resume', 'export', 'new', 'pause'].includes(c.type)) throw Error('请先在设置中连接 AI')
     switch (c.type) {
       case 'tab':
         if (!Object.hasOwn(tabs, c.tab) || !tabEnabled(c.tab, this.config().aiEnabled)) throw Error('未知页面')
@@ -125,21 +163,38 @@ export class Workbench {
         const next = this.config()
         if (old.clipboardHistory !== next.clipboardHistory) this.clip.setRecording(next.clipboardHistory)
         if (old.aiEnabled && !next.aiEnabled) {
+          const dataDir = app.getPath('userData')
           this.version++
           this.cli = { agy: '', codex: '' }
           this.quota.stop()
+          this.codexAccounts.stop()
+          this.usage.stop()
           this.quota = new QuotaService(this.config, () => this.discovery(), this.changed)
+          this.codexAccounts = this.makeCodexAccounts(dataDir, false)
+          this.usage = new TokenUsageService(dataDir, this.changed)
           this.room.pause()
           this.agent.stop()
           if (!tabEnabled(this.tab, false)) this.navigate('today')
         } else if (next.aiEnabled && (!old.aiEnabled || 'agy' in c.patch || 'codex' in c.patch)) {
           void this.quota.refresh()
+          void this.codexAccounts.refresh(true)
+          void this.usage.refresh()
         } else if (next.aiEnabled && old.interval !== next.interval) this.quota.schedule()
         if ('everything' in c.patch || 'everythingEnabled' in c.patch) this.search.ensureReady()
         this.changed()
         break
       }
-      case 'refresh': await this.quota.refresh(); break
+      case 'refresh':
+        void this.codexAccounts.refresh(false)
+        await this.quota.refresh()
+        break
+      case 'codexAccountsRefresh': await this.codexAccounts.refresh(false); break
+      case 'codexAccountsImport': await this.codexAccounts.refresh(true); break
+      case 'codexAccountAdd': await this.codexAccounts.addAccount(); break
+      case 'codexAccountSwitch': await this.codexAccounts.switchAccount(c.id); break
+      case 'codexAccountRemove': this.codexAccounts.removeAccount(c.id); break
+      case 'codexAutoRestart': this.codexAccounts.setAutoRestart(c.enabled); break
+      case 'usageRefresh': await this.usage.refresh(); break
       case 'marketRefresh': await this.market.refresh(); break
       case 'readCpuTemperature': this.telemetry.requestTemperature(); break
       case 'macroRefresh': await this.macro.refresh(); break
@@ -259,6 +314,8 @@ export class Workbench {
   close() {
     this.closed = true
     this.quota.stop()
+    this.codexAccounts.stop()
+    this.usage.stop()
     this.room.stop()
     this.market.stop()
     this.macro.stop()

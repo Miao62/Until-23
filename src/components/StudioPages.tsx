@@ -2,8 +2,12 @@ import { memo, useEffect, useRef, useState, type CSSProperties, Fragment } from 
 import { motion } from 'framer-motion'
 import { Activity, ArrowDownToLine, ArrowUpRight, Clipboard, Copy, ExternalLink, FolderOpen, GitBranch, GitCommitHorizontal, Globe2, LoaderCircle, MessageCircle, Pause, Play, Plus, RefreshCw, Send, ShieldCheck, Square, Terminal, Trash2, UploadCloud } from 'lucide-react'
 import { quotaBrands } from '../shared/brands'
+import { formatAccountReset, type CodexAccountReading } from '../shared/codexAccounts'
 import { members, percent, summary, usable, type Command, type Limit, type Studio, type Member, type Message } from '../shared/studio'
+import type { TokenSourceFilter } from '../shared/tokenUsage'
 import { duration } from '../shared/time'
+import { TokenUsageView } from './TokenUsageView'
+import { QuotaIntroOverlay } from './QuotaIntroOverlay'
 
 export type Dispatch = (c: Command) => Promise<boolean>
 
@@ -17,9 +21,9 @@ const brandAvatarUris: Record<string, string> = Object.fromEntries(
   Object.entries(quotaBrands).map(([k, v]) => [k, 'data:image/svg+xml;base64,' + btoa(v.svg)])
 )
 
-// Persist unsent drafts across tab switches without hoisting keystroke state to root App
+// Persist unsent drafts & filter across tab switches without hoisting keystroke state to root App
 let savedRoomDraft = ''
-let savedBlogNote = ''
+let savedUsageSource: TokenSourceFilter = 'all'
 
 export function useSecondClock() {
   const [now, setNow] = useState(Date.now)
@@ -43,6 +47,11 @@ export function useSecondClock() {
   return now
 }
 
+export function RefreshCountdown({ next }: { next: number }) {
+  const now = useSecondClock()
+  return `每 30 秒刷新 · ${Math.max(0, Math.ceil((next - now) / 1000))}s`
+}
+
 export const ink = (m: Member) => ({ '--brand-ink': m.color } as CSSProperties)
 
 export const Avatar = memo(function Avatar({ m }: { m: Member }) {
@@ -53,54 +62,246 @@ function Mark({ color = 'ok', pulse = false }: { color?: string; pulse?: boolean
   return <i className={'signal ' + color + (pulse ? ' breathe' : '')} />
 }
 
+function prefersReducedMotion(): boolean {
+  return typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
+}
+
 export const QuotaPage = memo(function QuotaPage({ studio: s, send }: { studio: Studio; send: Dispatch }) {
   const now = useSecondClock()
+  const [subMode, setSubModeState] = useState<'live' | 'usage'>('live')
+  const [usageSource, setUsageSourceState] = useState<TokenSourceFilter>(savedUsageSource)
+  const [sourceRollTick, setSourceRollTick] = useState(0)
+  const openingEnabled = s.config.openingAnimations !== false
+  const [introKey, setIntroKey] = useState(0)
+  const [introActive, setIntroActive] = useState(() => openingEnabled && !prefersReducedMotion())
+  const pageRef = useRef<HTMLDivElement | null>(null)
+  const lastNavRef = useRef(s.navigation)
+
+  useEffect(() => {
+    if (!openingEnabled && introActive) setIntroActive(false)
+  }, [openingEnabled, introActive])
+
+  useEffect(() => {
+    if (lastNavRef.current !== s.navigation) {
+      lastNavRef.current = s.navigation
+      setSubModeState('live')
+    }
+  }, [s.navigation])
+
+  const replayIntro = () => {
+    if (!openingEnabled || prefersReducedMotion()) return
+    if (pageRef.current) pageRef.current.scrollTop = 0
+    setIntroActive(true)
+    setIntroKey(k => k + 1)
+  }
+
+  const setSubMode = (next: 'live' | 'usage') => {
+    if (next === subMode) {
+      if (next === 'live' && !introActive) replayIntro()
+      return
+    }
+    setSubModeState(next)
+  }
+  const setUsageSource = (next: TokenSourceFilter) => {
+    if (next === usageSource) return
+    savedUsageSource = next
+    setUsageSourceState(next)
+    setSourceRollTick(t => t + 1)
+  }
+
   const q = s.quota, total = summary(q.rows, now)
   const lowWarn = !!(total.low && total.low.value < 20)
-  return <div className="page quota-page">
+  const u = s.usage
+  const ca = s.codexAccounts
+  const syncTime = u.updatedAt ? new Date(u.updatedAt).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' }) : ''
+
+  return <div ref={pageRef} className={'page quota-page' + (subMode === 'usage' ? ' is-usage-mode' : '') + (introActive ? ' is-quota-intro' : '')}>
+    {introActive && (
+      <QuotaIntroOverlay
+        key={introKey}
+        stageRef={pageRef}
+        onDone={() => setIntroActive(false)}
+        onSkip={() => setIntroActive(false)}
+      />
+    )}
     <div className="page-head">
-      <div><p className="eyebrow">QUOTA WATCH</p><h1>模型余量</h1></div>
-      <motion.button whileTap={{ scale: 0.96 }} className="subtle" disabled={q.busy} onClick={() => void send({ type: 'refresh' })}>
-        <RefreshCw size={14} className={q.busy ? 'spin' : ''} />{q.busy ? '刷新中' : '立即刷新'}
-      </motion.button>
-    </div>
-    <motion.section className={'quota-hero' + (lowWarn ? ' is-warn' : '') + (q.busy ? ' is-busy' : '')} initial={{ opacity: 0, y: 6 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.22, ease: EASE_OUT }}>
-      <div><span className="hero-kicker"><Activity size={14} />额度总览</span><h2>{total.label}</h2></div>
-      <div className="hero-count"><small>已同步窗口</small><b>{total.count}<em> / 6</em></b></div>
-    </motion.section>
-    <div className="quota-grid">{members.map((m, i) => {
-      const r = q.rows[i], brand = quotaBrands[m.brand]
-      const subLabel = ['Antigravity', 'Antigravity · 共享组', 'Codex'][i]
-      return <motion.section
-        className={'quota-card brand-' + m.brand}
-        key={m.alias}
-        style={{ '--brand-ink': brand.color } as CSSProperties}
-        initial={{ opacity: 0, y: 8 }}
-        animate={{ opacity: 1, y: 0 }}
-        transition={{ duration: 0.22, delay: 0.03 + i * 0.035, ease: EASE_OUT }}
-      >
-        <header>
-          <span className="avatar"><img alt="" src={brandAvatarUris[m.brand]} /></span>
-          <div className="quota-title">
-            <h2>{m.brand}</h2>
-            <p>{subLabel}</p>
+      <div className="mkt-head-left">
+        <div>
+          <p className="eyebrow">{subMode === 'live' ? 'QUOTA WATCH' : 'TOKEN OBSERVATORY'}</p>
+          <h1>{subMode === 'live' ? '模型余量' : '用量统计'}</h1>
+        </div>
+        <div className="mkt-mode-switch" role="tablist" aria-label="额度视图切换">
+          {([
+            { id: 'live', label: '实时余量' },
+            { id: 'usage', label: '用量统计' }
+          ] as const).map(item => (
+            <button
+              key={item.id}
+              role="tab"
+              aria-selected={subMode === item.id}
+              className={subMode === item.id ? 'on' : ''}
+              onClick={() => setSubMode(item.id)}
+            >
+              {subMode === item.id && (
+                <motion.span
+                  layoutId="quota-mode-pill"
+                  className="mkt-mode-pill"
+                  transition={{ type: 'spring', stiffness: 520, damping: 36, mass: 0.72 }}
+                />
+              )}
+              <span className="mkt-mode-inner">{item.label}</span>
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {subMode === 'live' ? (
+        <motion.button whileTap={{ scale: 0.96 }} className="subtle" disabled={q.busy} onClick={() => void send({ type: 'refresh' })}>
+          <RefreshCw size={14} className={q.busy ? 'spin' : ''} />{q.busy ? '刷新中' : '立即刷新'}
+        </motion.button>
+      ) : (
+        <div className="usage-head-right">
+          <div className="usage-src-switch" role="tablist" aria-label="数据来源">
+            {([
+              { id: 'all', label: '全部' },
+              { id: 'agy', label: 'Antigravity' },
+              { id: 'codex', label: 'Codex' }
+            ] as const).map(item => (
+              <button
+                key={item.id}
+                role="tab"
+                aria-selected={usageSource === item.id}
+                className={(usageSource === item.id ? 'on ' : '') + 'opt-' + item.id}
+                onClick={() => setUsageSource(item.id)}
+              >
+                {item.id !== 'all' && <i className={'usage-src-dot dot-' + item.id} />}
+                <span>{item.label}</span>
+              </button>
+            ))}
           </div>
-        </header>
-        <Metric empty={r.at ? undefined : r.error ? '暂无读数' : '等待读取'} label="5 小时剩余" limit={r.five} now={now} />
-        <Metric empty={r.at ? undefined : r.error ? '暂无读数' : '等待读取'} label="周额度剩余" limit={r.week} now={now} />
-        <footer title={r.error || '客户端连接状态'}>
-          <Mark color={r.error ? 'warning' : r.at ? 'ok' : 'quiet'} />
-          {r.at ? (r.error ? '上次读数 ' : '采集于 ') + new Date(r.at).toLocaleTimeString('en-GB') : r.error ? '查询失败' : '正在连接'}
-        </footer>
-        {r.error && <div className="inline-error">{r.error}</div>}
-      </motion.section>
-    })}</div>
-    <div className="page-foot">
-      <span><Mark color="quiet" />每 {s.config.interval} 分钟采集</span>
-      <span>{q.busy ? '正在读取客户端' : '下次刷新 ' + duration(q.next - now).slice(3)}</span>
+          <button
+            className="usage-sync-link"
+            disabled={u.busy}
+            onClick={() => void send({ type: 'usageRefresh' })}
+            title="立即重新扫描本机 Antigravity 与 Codex 日志"
+          >
+            <span>{u.busy ? '同步中' : syncTime ? `同步于 ${syncTime}` : '立即同步'}</span>
+            <RefreshCw size={11} className={u.busy ? 'spin' : ''} />
+          </button>
+        </div>
+      )}
     </div>
+
+    {subMode === 'usage' ? (
+      <TokenUsageView usage={u} source={usageSource} sourceRollTick={sourceRollTick} />
+    ) : (
+      <>
+        <motion.section className={'quota-hero' + (lowWarn ? ' is-warn' : '') + (q.busy ? ' is-busy' : '')} initial={{ opacity: 0, y: 6 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.22, ease: EASE_OUT }}>
+          <div><span className="hero-kicker"><Activity size={14} />额度总览</span><h2>{total.label}</h2></div>
+          <div className="hero-count"><small>已同步窗口</small><b>{total.count}<em> / 6</em></b></div>
+        </motion.section>
+        <div className="quota-grid">{members.map((m, i) => {
+          const r = q.rows[i], brand = quotaBrands[m.brand]
+          const subLabel = ['Antigravity', 'Antigravity · 共享组', 'Codex'][i]
+          return <motion.section
+            className={'quota-card brand-' + m.brand}
+            key={m.alias}
+            style={{ '--brand-ink': brand.color } as CSSProperties}
+            initial={{ opacity: 0, y: 8 }}
+            animate={{ opacity: 1, y: 0 }}
+            transition={{ duration: 0.22, delay: 0.03 + i * 0.035, ease: EASE_OUT }}
+          >
+            <header>
+              <span className="avatar"><img alt="" src={brandAvatarUris[m.brand]} /></span>
+              <div className="quota-title">
+                <h2>{m.brand}</h2>
+                <p>{subLabel}</p>
+              </div>
+            </header>
+            <Metric empty={r.at ? undefined : r.error ? '暂无读数' : '等待读取'} label="5 小时剩余" limit={r.five} now={now} />
+            <Metric empty={r.at ? undefined : r.error ? '暂无读数' : '等待读取'} label="周额度剩余" limit={r.week} now={now} />
+            <footer title={r.error || '客户端连接状态'}>
+              <Mark color={r.error ? 'warning' : r.at ? 'ok' : 'quiet'} />
+              {r.at ? (r.error ? '上次读数 ' : '采集于 ') + new Date(r.at).toLocaleTimeString('en-GB') : r.error ? '查询失败' : '正在连接'}
+            </footer>
+            {r.error && <div className="inline-error">{r.error}</div>}
+          </motion.section>
+        })}</div>
+
+        {ca.accounts.length > 0 && (
+          <motion.div
+            className="codex-strip"
+            initial={{ opacity: 0, y: 6 }}
+            animate={{ opacity: 1, y: 0 }}
+            transition={{ duration: 0.22, delay: 0.11, ease: EASE_OUT }}
+          >
+            {ca.accounts.map(acc => (
+              <CodexAccountSlot
+                key={acc.id}
+                acc={acc}
+                now={now}
+                switching={ca.switchingId === acc.id}
+                disableSwitch={!!ca.switchingId || ca.adding}
+                onSwitch={() => void send({ type: 'codexAccountSwitch', id: acc.id })}
+              />
+            ))}
+          </motion.div>
+        )}
+
+        <div className="page-foot">
+          <span><Mark color="quiet" />每 {s.config.interval} 分钟采集</span>
+          <span>{q.busy || ca.busy ? '正在读取客户端' : '下次刷新 ' + duration(q.next - now).slice(3)}</span>
+        </div>
+      </>
+    )}
   </div>
 })
+
+function CodexAccountSlot({
+  acc,
+  now,
+  switching,
+  disableSwitch,
+  onSwitch
+}: {
+  acc: CodexAccountReading
+  now: number
+  switching: boolean
+  disableSwitch: boolean
+  onSwitch: () => void
+}) {
+  const fiveVal = usable(acc.five, now)
+  const weekVal = usable(acc.week, now)
+  const fivePct = Math.max(0, Math.min(100, fiveVal ?? 0))
+  const weekPct = Math.max(0, Math.min(100, weekVal ?? 0))
+  const fiveReset = formatAccountReset(acc.five, now)
+  const weekReset = formatAccountReset(acc.week, now)
+
+  return (
+    <button
+      type="button"
+      className={'codex-slot' + (acc.active ? ' is-active' : '') + (switching ? ' is-switching' : '')}
+      disabled={disableSwitch}
+      onClick={() => { if (!acc.active && !disableSwitch) onSwitch() }}
+      title={acc.active ? acc.email : `切换至 ${acc.email}`}
+      aria-label={acc.email}
+      aria-pressed={acc.active}
+    >
+      <div className={'codex-bar-row' + (fiveVal !== undefined && fiveVal <= 10 ? ' is-low' : '')}>
+        <span>5h</span>
+        <div className="codex-bar-track"><i className={fivePct > 0 ? 'has-tip' : ''} style={{ width: fivePct + '%' }} /></div>
+        <b>{percent(fiveVal)}</b>
+        <time title={acc.five?.reset ? new Date(acc.five.reset).toLocaleString() : undefined}>{fiveReset}</time>
+      </div>
+      <div className={'codex-bar-row' + (weekVal !== undefined && weekVal <= 10 ? ' is-low' : '')}>
+        <span>7d</span>
+        <div className="codex-bar-track"><i className={weekPct > 0 ? 'has-tip' : ''} style={{ width: weekPct + '%' }} /></div>
+        <b>{percent(weekVal)}</b>
+        <time title={acc.week?.reset ? new Date(acc.week.reset).toLocaleString() : undefined}>{weekReset}</time>
+      </div>
+    </button>
+  )
+}
 
 function Metric({ label, limit, now, empty }: { empty?: string; label: string; limit?: Limit; now: number }) {
   const value = usable(limit, now), delta = (limit?.reset ?? 0) - now

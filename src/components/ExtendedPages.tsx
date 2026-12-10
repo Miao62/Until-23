@@ -1,4 +1,4 @@
-import { memo, useEffect, useId, useMemo, useRef, useState, type CSSProperties } from 'react'
+import { memo, useCallback, useEffect, useId, useMemo, useRef, useState, type CSSProperties } from 'react'
 import { motion, AnimatePresence } from 'framer-motion'
 import {
   Activity, Archive, ArrowDown, ArrowUp, Bell, BellRing, Code2, Copy, Cpu, ExternalLink, Eye, EyeOff, FileImage,
@@ -15,15 +15,18 @@ import {
   type SearchItem,
   type SearchSort,
   type Studio,
-  type TelemetrySample
+  type TelemetrySample,
+  type TelemetryState
 } from '../shared/studio'
 import { appName, processTip, resourceHotspots } from '../shared/telemetry'
-import { useSecondClock, type Dispatch } from './StudioPages'
+import { RefreshCountdown, type Dispatch } from './StudioPages'
 import { PortfolioView } from './PortfolioView'
 import { DailyCandles } from './DailyCandles'
 import type { DailyBar } from '../shared/dailyBars'
 import { MacroView } from './MacroView'
 import { FedView } from './FedView'
+import { MarketIntroOverlay, type IntroPhase } from './MarketIntroOverlay'
+import { SystemIntroOverlay } from './SystemIntroOverlay'
 
 const EASE_OUT = [0.22, 1, 0.36, 1] as const
 
@@ -225,16 +228,44 @@ const mktViewVariants = {
   exit: (d: number) => ({ opacity: 0, x: d * -12 })
 }
 
+function prefersReducedMotion(): boolean {
+  return typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
+}
+
 export const MarketPage = memo(function MarketPage({ studio: s, send, notify }: { studio: Studio; send: Dispatch; notify?: (msg: string) => void }) {
-  const now = useSecondClock()
   const [view, setView] = useState<MarketViewId>('global')
   const [viewDir, setViewDir] = useState(1)
   const [selectedId, setSelectedId] = useState<string | null>(null)
+  const openingEnabled = s.config.openingAnimations !== false
+  const [introKey, setIntroKey] = useState(0)
+  const [introPhase, setIntroPhase] = useState<IntroPhase>(() => (!openingEnabled || prefersReducedMotion() ? 'done' : 'playing'))
+  const lastNavRef = useRef(s.navigation)
   const m = s.market
   const redUp = s.config.redUp
   const stats = useMemo(() => marketSummary(m.quotes), [m.quotes])
   const selected = selectedId ? m.quotes.find(q => q.id === selectedId) : null
-  const secsLeft = Math.max(0, Math.ceil((m.next - now) / 1000))
+
+  useEffect(() => {
+    if (!openingEnabled && introPhase !== 'done') setIntroPhase('done')
+  }, [openingEnabled, introPhase])
+
+  useEffect(() => {
+    if (lastNavRef.current !== s.navigation) {
+      lastNavRef.current = s.navigation
+      setView('global')
+      setSelectedId(null)
+    }
+  }, [s.navigation])
+
+  const triggerGlobalIntro = () => {
+    if (!openingEnabled || prefersReducedMotion()) {
+      setIntroPhase('done')
+      return
+    }
+    setSelectedId(null)
+    setIntroPhase('playing')
+    setIntroKey(k => k + 1)
+  }
 
   const switchView = (next: MarketViewId) => {
     if (next === view) return
@@ -242,6 +273,7 @@ export const MarketPage = memo(function MarketPage({ studio: s, send, notify }: 
     const nextIdx = MARKET_VIEWS.findIndex(v => v.id === next)
     setViewDir(nextIdx >= prevIdx ? 1 : -1)
     setView(next)
+    setIntroPhase('done')
   }
 
   const eyebrow = view === 'global' ? 'GLOBAL MARKETS' : view === 'macro' ? 'MACRO INDICATORS' : view === 'fed' ? 'FED & INFLATION DESK' : 'PERSONAL ACTIVE ETF'
@@ -249,11 +281,20 @@ export const MarketPage = memo(function MarketPage({ studio: s, send, notify }: 
   const isBusy = view === 'global' ? m.busy : view === 'macro' ? s.macro.busy : view === 'fed' ? s.fed.busy : s.portfolio.busy
   const refreshCmd = view === 'global' ? 'marketRefresh' : view === 'macro' ? 'macroRefresh' : 'fedRefresh'
 
-  return <div className="page market-page">
+  return <div className={'page market-page' + (introPhase === 'playing' ? ' is-mkt-intro-playing' : introPhase === 'revealing' ? ' is-mkt-intro-revealing' : '')}>
+    {introPhase !== 'done' && view === 'global' && (
+      <MarketIntroOverlay
+        key={introKey}
+        quotes={m.quotes}
+        redUp={redUp}
+        onPhaseChange={setIntroPhase}
+        onSkip={() => setIntroPhase('done')}
+      />
+    )}
     <div className="page-head">
       <div className="mkt-head-left">
         <div>
-          <p className="eyebrow">{eyebrow}</p>
+          <p className="eyebrow" onClick={view === 'global' ? triggerGlobalIntro : undefined} title={view === 'global' ? '重播开场动画' : undefined}>{eyebrow}</p>
           <h1>{heading}</h1>
         </div>
         <div className="mkt-mode-switch" role="tablist">
@@ -307,10 +348,10 @@ export const MarketPage = memo(function MarketPage({ studio: s, send, notify }: 
         {view === 'etf' ? (
           <PortfolioView portfolio={s.portfolio} redUp={redUp} send={send} notify={notify} />
         ) : view === 'macro' ? (
-          <MacroView macro={s.macro} redUp={redUp} now={now} />
+          <MacroView macro={s.macro} redUp={redUp} />
         ) : view === 'fed' ? (
           <FedView fed={s.fed} />
-        ) : <>
+        ) : <div className="mkt-global-stage">
 
     <div className="mkt-pulse">
       <div className="mkt-breadth">
@@ -347,14 +388,15 @@ export const MarketPage = memo(function MarketPage({ studio: s, send, notify }: 
         const rangePct = q.high !== undefined && q.low !== undefined && q.price !== undefined && q.high > q.low
           ? Math.max(0, Math.min(100, ((q.price - q.low) / (q.high - q.low)) * 100))
           : 50
-        return <motion.button
+        const col = i % 4
+        const revealDelayMs = Math.min(col, 3 - col) * 32 + (i >= 4 ? 16 : 0)
+        return <button
           key={q.id}
           type="button"
+          data-mkt-idx={i}
           className={'mkt-card' + (isSel ? ' selected' : '')}
+          style={{ '--reveal-delay': `${revealDelayMs}ms` } as CSSProperties}
           onClick={() => setSelectedId(isSel ? null : q.id)}
-          initial={{ opacity: 0, y: 8 }}
-          animate={{ opacity: 1, y: 0 }}
-          transition={{ duration: 0.2, delay: i * 0.02, ease: EASE_OUT }}
         >
           <header>
             <div className="mkt-title">
@@ -380,15 +422,15 @@ export const MarketPage = memo(function MarketPage({ studio: s, send, notify }: 
             </div>
             <span className="mkt-hl">{q.error ? '重试中' : (q.currency || 'USD')}</span>
           </footer>
-        </motion.button>
+        </button>
       })}
     </div>
 
     <div className="page-foot">
       <span>点击行情卡片查看逐日开高低收 · 数据源 {m.sourceLabel || '双通道实时行情'}</span>
-      <span>{m.busy ? '正在刷新行情…' : `每 30 秒刷新 · ${secsLeft}s`}</span>
+      <span>{m.busy ? '正在刷新行情…' : <RefreshCountdown next={m.next} />}</span>
     </div>
-        </>}
+        </div>}
       </motion.div>
     </AnimatePresence>
   </div>
@@ -415,18 +457,8 @@ const hotspotDimensions = {
 }
 
 const ResourceHotspots = memo(function ResourceHotspots({ sample }: { sample: TelemetrySample | null }) {
-  const { columns, level, message } = useMemo(() => resourceHotspots(sample), [sample])
-  return <section className="sys-hogs" aria-labelledby="sys-hogs-title">
-    <h2 id="sys-hogs-title">大额资源占用雷达</h2>
-    <div className="hog-banner" data-level={level}>
-      <i className="hog-dot" aria-hidden="true" />
-      <span>{message}</span>
-      <div className="hog-badges">
-        {level === 'normal'
-          ? <small>{sample ? '负载平稳' : '采集中'}</small>
-          : columns.map(({ dim, count }) => <small key={dim}>{hotspotDimensions[dim].short} {count}</small>)}
-      </div>
-    </div>
+  const { columns } = useMemo(() => resourceHotspots(sample), [sample])
+  return <section className="sys-hogs" aria-label="资源占用分布">
     <div className="hog-grid">
       {columns.map(({ dim, rows, count }) => {
         const { title, icon: Icon, color } = hotspotDimensions[dim]
@@ -451,14 +483,30 @@ const ResourceHotspots = memo(function ResourceHotspots({ sample }: { sample: Te
   </section>
 })
 
-export const SystemPage = memo(function SystemPage({ studio: s, notify }: { studio: Studio; notify?: (msg: string) => void }) {
-  const tel = s.telemetry
+export const SystemPage = memo(function SystemPage({ telemetry: tel, openingEnabled, notify }: {
+  telemetry: TelemetryState; openingEnabled: boolean; notify?: (msg: string) => void
+}) {
   const cur = tel.current
   const hist = tel.history
   const [rightTab, setRightTab] = useState<'proc' | 'ports'>('proc')
   const [ports, setPorts] = useState<PortInfo[]>([])
   const [portBusy, setPortBusy] = useState(false)
   const [portQuery, setPortQuery] = useState('')
+  const [introKey, setIntroKey] = useState(0)
+  const [introActive, setIntroActive] = useState(() => openingEnabled && !prefersReducedMotion())
+  const finishIntro = useCallback(() => setIntroActive(false), [])
+  const pageRef = useRef<HTMLDivElement | null>(null)
+
+  useEffect(() => {
+    if (!openingEnabled && introActive) setIntroActive(false)
+  }, [openingEnabled, introActive])
+
+  const replayIntro = () => {
+    if (!openingEnabled || prefersReducedMotion()) return
+    if (pageRef.current) pageRef.current.scrollTop = 0
+    setIntroActive(true)
+    setIntroKey(k => k + 1)
+  }
 
   const refreshPorts = async () => {
     setPortBusy(true)
@@ -495,9 +543,10 @@ export const SystemPage = memo(function SystemPage({ studio: s, notify }: { stud
   const vramPct = cur?.gpu && cur.gpu.vramTotalMb > 0 ? Math.round((cur.gpu.vramUsedMb / cur.gpu.vramTotalMb) * 100) : 0
   const highCls = (v?: number) => v !== undefined && v >= 90 ? 'load-high' : ''
 
-  return <div className="page system-page">
+  return <div className={'sys-viewport' + (introActive ? ' is-sys-intro' : '')}>
+    <div ref={pageRef} className="page system-page" onFocusCapture={introActive ? finishIntro : undefined}>
     <div className="page-head">
-      <div><p className="eyebrow">SYSTEM TELEMETRY</p><h1>系统性能</h1></div>
+      <div><p className="eyebrow" onClick={replayIntro} title="重播芯片核心开场动画">SYSTEM TELEMETRY</p><h1>系统性能</h1></div>
       <div className="sys-badge">
         <i className={'signal ' + (cur ? 'ok breathe' : 'quiet')} />
         <span>{cur ? `已运行 ${fmtUptime(cur.uptimeSec)} · ${cur.cpu.processes} 进程` : '正在初始化采样…'}</span>
@@ -508,7 +557,7 @@ export const SystemPage = memo(function SystemPage({ studio: s, notify }: { stud
 
     <div className="sys-grid">
       {/* CPU */}
-      <motion.section className="sys-card" style={{ '--sys-ink': 'var(--sys-cpu)' } as CSSProperties} initial={{ opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.2, ease: EASE_OUT }}>
+      <section className="sys-card" style={{ '--sys-ink': 'var(--sys-cpu)' } as CSSProperties}>
         <header>
           <span className="sys-icon"><Cpu size={15} /></span>
           <div><b>CPU</b><small>{cur?.cpu.name || '读取处理器信息…'}</small></div>
@@ -525,10 +574,10 @@ export const SystemPage = memo(function SystemPage({ studio: s, notify }: { stud
               {cur.cpu.temperatureAccess === 'pending' ? '读取中…' : '授权读取'}</button> : <b>{cur ? '暂无读数' : '—'}</b>}</span>
           <span>线程 <b>{cur?.cpu.threads ?? '—'}</b></span>
         </footer>
-      </motion.section>
+      </section>
 
       {/* Memory */}
-      <motion.section className="sys-card" style={{ '--sys-ink': 'var(--sys-mem)' } as CSSProperties} initial={{ opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.2, delay: 0.03, ease: EASE_OUT }}>
+      <section className="sys-card" style={{ '--sys-ink': 'var(--sys-mem)' } as CSSProperties}>
         <header>
           <span className="sys-icon"><MemoryStick size={15} /></span>
           <div><b>内存</b><small>{cur ? `${cur.memory.usedGb} / ${cur.memory.totalGb} GB` : '读取内存信息…'}</small></div>
@@ -541,10 +590,10 @@ export const SystemPage = memo(function SystemPage({ studio: s, notify }: { stud
           <span>总量 <b>{cur ? cur.memory.totalGb + ' GB' : '—'}</b></span>
           {cur?.memory.tempC != null && <span title="有多个内存条传感器时显示最高温度">温度 <b>{cur.memory.tempC}°C</b></span>}
         </footer>
-      </motion.section>
+      </section>
 
       {/* GPU */}
-      <motion.section className="sys-card" style={{ '--sys-ink': 'var(--sys-gpu)' } as CSSProperties} initial={{ opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.2, delay: 0.06, ease: EASE_OUT }}>
+      <section className="sys-card" style={{ '--sys-ink': 'var(--sys-gpu)' } as CSSProperties}>
         <header>
           <span className="sys-icon"><Monitor size={15} /></span>
           <div><b>GPU</b><small>{cur?.gpu?.name || '未检测到独立 GPU 遥测'}</small></div>
@@ -555,10 +604,10 @@ export const SystemPage = memo(function SystemPage({ studio: s, notify }: { stud
           <span>显存 <b>{cur?.gpu ? `${(cur.gpu.vramUsedMb / 1024).toFixed(1)} / ${(cur.gpu.vramTotalMb / 1024).toFixed(1)} GB (${vramPct}%)` : '—'}</b></span>
           <span>温度 <b>{cur?.gpu ? cur.gpu.tempC + '°C' : '—'}</b></span>
         </footer>
-      </motion.section>
+      </section>
 
       {/* Disk & Network */}
-      <motion.section className="sys-card" style={{ '--sys-ink': 'var(--sys-net)' } as CSSProperties} initial={{ opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.2, delay: 0.09, ease: EASE_OUT }}>
+      <section className="sys-card" style={{ '--sys-ink': 'var(--sys-net)' } as CSSProperties}>
         <header>
           <span className="sys-icon"><Wifi size={15} /></span>
           <div><b>网络与磁盘</b><small>{cur ? `${cur.network.name}${cur.network.linkMbps ? ' · ' + cur.network.linkMbps + ' Mbps' : ''}` : '读取中…'}</small></div>
@@ -572,7 +621,7 @@ export const SystemPage = memo(function SystemPage({ studio: s, notify }: { stud
           <span><ArrowUp size={11} /> <b>{cur ? fmtSpeed(cur.network.upKb) : '—'}</b></span>
           <span><HardDrive size={11} /> <b>{cur ? `R ${cur.disk.readMb} / W ${cur.disk.writeMb} MB/s` : '—'}</b></span>
         </footer>
-      </motion.section>
+      </section>
     </div>
 
     <ResourceHotspots sample={cur} />
@@ -638,7 +687,15 @@ export const SystemPage = memo(function SystemPage({ studio: s, notify }: { stud
         )}
       </section>
     </div>
+    </div>
+    {introActive && <SystemIntroOverlay key={introKey} pageRef={pageRef} onDone={finishIntro} />}
   </div>
+}, (previous, next) => {
+  // IPC clones each full snapshot, including when only another page changes.
+  const last = previous.telemetry, current = next.telemetry
+  return previous.openingEnabled === next.openingEnabled && previous.notify === next.notify &&
+    last.error === current.error && (last === current ||
+      (current.revision !== undefined && last.revision === current.revision))
 })
 
 /* ================= 3. Everything Instant Search Page ================= */

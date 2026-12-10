@@ -13,6 +13,7 @@ function pushPoint(arr: number[], value: number) {
 
 export class TelemetryService {
   state: TelemetryState = {
+    revision: 0,
     active: false,
     current: null,
     history: { cpu: [], ram: [], gpu: [], disk: [], netDown: [], netUp: [] },
@@ -105,6 +106,7 @@ export class TelemetryService {
   }
 
   private ingest(sample: TelemetrySample) {
+    this.state.revision = (this.state.revision ?? 0) + 1
     this.state.current = sample
     this.state.error = ''
     this.state.history = {

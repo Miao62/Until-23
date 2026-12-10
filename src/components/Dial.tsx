@@ -1,8 +1,10 @@
-import { memo, useEffect, useId, useRef, useState, type CSSProperties } from 'react'
+import { memo, useEffect, useId, useMemo, useRef, useState, type CSSProperties } from 'react'
 import { MoonStar, Sun, Sunrise, Sunset } from 'lucide-react'
+import type { AstroLocation } from '../shared/astroLocation'
+import { bearing, equatorial, solar } from '../shared/astronomy'
 import { blocks, clock, duration, type Timing } from '../shared/time'
-import { DialKineticCanvas, StarTrailsCanvas, watchMotion } from './ObservatoryCanvas'
-import { dial, dialPoint, elapsedArc, ticks } from './dialGeometry'
+import { DialKineticCanvas, StarTrailsCanvas, watchMotion, type SkyWeather } from './ObservatoryCanvas'
+import { dial, dialPoint, elapsedArc, minuteTicks, ticks } from './dialGeometry'
 
 export const phases = {
   morning: { label: '晨雾', Icon: Sunrise }, day: { label: '午后', Icon: Sun },
@@ -14,13 +16,46 @@ export type Atmosphere = keyof typeof phases
 const p0 = dialPoint(dial.begin, dial.radius), p1 = dialPoint(dial.begin + dial.sweep, dial.radius)
 const path = elapsedArc(1)
 
-export const ObservatorySky = memo(function ObservatorySky({ atmosphere }: { atmosphere: Atmosphere }) {
+// Map observer's real solar azimuth (East ~90° -> left/east, South ~180° -> center, West ~270° -> right/west)
+// onto a refined horizontal sky coordinate [20%..80%]
+function solarGlowX(nowMs: number, loc?: AstroLocation): string {
+  if (!loc) return '52%'
+  const minute = Math.floor(nowMs / 60_000) * 60_000
+  const eq = equatorial(solar(minute).lon, 0, minute)
+  const az = bearing(minute, loc, eq.ra, eq.dec) // 0=N, 90=E, 180=S, 270=W
+  // East (90°) -> 24%, South (180°) -> 50%, West (270°) -> 76%
+  const ratio = Math.max(-1, Math.min(1, (az - 180) / 100))
+  return (50 + ratio * 28).toFixed(1) + '%'
+}
+
+export const ObservatorySky = memo(function ObservatorySky({
+  atmosphere,
+  loc,
+  weather
+}: {
+  atmosphere: Atmosphere
+  loc?: AstroLocation
+  weather?: SkyWeather
+}) {
+  const minuteBucket = Math.floor(Date.now() / 60_000)
+  const sunX = useMemo(() => solarGlowX(minuteBucket * 60_000, loc), [minuteBucket, loc?.lat, loc?.lon])
+  const windy = (weather?.wind ?? 0) > 0.08
+  const hearth = (weather?.fire ?? 0) > 0.08
+
   return (
-    <div className={'obs-sky is-' + atmosphere} aria-hidden="true">
-      <StarTrailsCanvas atmosphere={atmosphere} />
-      <div className="obs-cloud" />
-      {atmosphere === 'day' && <div className="obs-ray" />}
+    <div
+      className={'obs-sky is-' + atmosphere + (windy ? ' is-windy' : '')}
+      style={{ '--sun-x': sunX, '--hearth-op': ((weather?.fire ?? 0) * 0.45).toFixed(2) } as CSSProperties}
+      aria-hidden="true"
+    >
+      <StarTrailsCanvas atmosphere={atmosphere} weather={weather} />
+      <div className="obs-horizon-glow" />
+      {atmosphere === 'day' && <>
+        <div className="obs-ray r1" />
+        <div className="obs-ray r2" />
+      </>}
       {atmosphere === 'dusk' && <div className="obs-afterglow" />}
+      {hearth && <div className="obs-hearth" />}
     </div>
   )
 })
@@ -95,20 +130,29 @@ export const Dial = memo(function Dial({
   now,
   deadline,
   atmosphere,
-  hero = false
+  hero = false,
+  openingEnabled = true,
+  focusProgress
 }: {
   t: Timing
   now: number
   deadline: string
   atmosphere: Atmosphere
   hero?: boolean
+  openingEnabled?: boolean
+  focusProgress?: number
 }) {
   const uid = useId().replaceAll(':', '')
-  const [sweepFrac, setSweepFrac] = useState(() => (hero ? 0 : 1))
-  const [arrived, setArrived] = useState(() => !hero)
+  const runSweep = hero && openingEnabled
+  const [sweepFrac, setSweepFrac] = useState(() => (runSweep ? 0 : 1))
+  const [arrived, setArrived] = useState(() => !runSweep)
   const [showCs, setShowCs] = useState(() => savedShowCs)
   useEffect(() => {
-    if (!hero) return
+    if (!runSweep) {
+      setSweepFrac(1)
+      setArrived(true)
+      return
+    }
     const durationMs = 680
     let elapsedMs = 0, last = 0, raf = 0
     const step = (now: number) => {
@@ -132,7 +176,7 @@ export const Dial = memo(function Dial({
       }
     })
     return () => { unwatch(); cancelAnimationFrame(raf) }
-  }, [hero])
+  }, [runSweep])
 
   const shownElapsed = Math.max(0, Math.min(1, t.elapsed * sweepFrac))
   const progress = hero ? elapsedArc(shownElapsed) : path
@@ -149,6 +193,14 @@ export const Dial = memo(function Dial({
   }
 
   return <div className={'dial' + (hero ? ' is-hero' : '') + (hero && !arrived ? ' is-awakening' : '') + (hero && t.over ? ' is-resting' : '') + (urgent ? ' is-urgent' : '')}>
+    {/* Domed anti-reflective sapphire watch-crystal optics: curved sheen band + rotating bevel rim */}
+    {hero && (
+      <div className="dial-crystal" aria-hidden="true">
+        <div className="dial-crystal-sheen" />
+        <div className="dial-crystal-rim" />
+      </div>
+    )}
+
     <svg viewBox="0 0 300 229" className="dial-svg" aria-hidden="true">
       <defs>
         <linearGradient id={uid + 'arc'} gradientUnits="userSpaceOnUse"
@@ -162,9 +214,35 @@ export const Dial = memo(function Dial({
         </radialGradient>
       </defs>
 
-      {/* Single whisper-fine outer horological ring (hero dial only) */}
+      {/* Outer 60s orbit + 4 cardinal astrolabe diamond pips & inner 60m complication track */}
       {hero && (
-        <circle cx={dial.cx} cy={dial.cy} r={dial.orbit} className="dial-orbit-outer" />
+        <g className="dial-complication">
+          <circle cx={dial.cx} cy={dial.cy} r={dial.orbit} className="dial-orbit-outer" />
+          {[0, 90, 180, 270].map(deg => {
+            const pt = dialPoint(deg, dial.orbit)
+            return (
+              <path
+                key={deg}
+                d={`M ${pt.x} ${pt.y - 2.1} L ${pt.x + 2.1} ${pt.y} L ${pt.x} ${pt.y + 2.1} L ${pt.x - 2.1} ${pt.y} Z`}
+                className="dial-cardinal"
+              />
+            )
+          })}
+          <circle cx={dial.cx} cy={dial.cy} r={dial.minuteR} className="dial-minute-track" />
+          {minuteTicks.map(({ a, b, cardinal }, i) => (
+            <line
+              key={i}
+              x1={a.x}
+              y1={a.y}
+              x2={b.x}
+              y2={b.y}
+              className={cardinal ? 'dial-min-tick major' : 'dial-min-tick'}
+            />
+          ))}
+          {focusProgress !== undefined && focusProgress > 0 && (
+            <circle cx={dial.cx} cy={dial.cy} r={dial.focusR} className="dial-focus-track" />
+          )}
+        </g>
       )}
 
       {ticks.map(({ a, b, hi, major }, i) => {
@@ -223,7 +301,14 @@ export const Dial = memo(function Dial({
       <text x={p1.x + 3} y={p1.y + 17} className="scale-label">{deadline}</text>
     </svg>
 
-    {hero && <DialKineticCanvas shownElapsed={shownElapsed} arriving={!arrived} over={t.over} />}
+    {hero && (
+      <DialKineticCanvas
+        shownElapsed={shownElapsed}
+        arriving={!arrived}
+        over={t.over}
+        focusProgress={focusProgress}
+      />
+    )}
 
     <div className="dial-readout">
       <Icon size={19} strokeWidth={1.45} className="dial-icon" />

@@ -3,6 +3,7 @@ import { AnimatePresence, motion } from 'framer-motion'
 import { Activity, DollarSign, Flame, Landmark, X } from 'lucide-react'
 import { computeMacroInsights, type MacroQuote, type MacroState } from '../shared/macro'
 
+import { RefreshCountdown } from './StudioPages'
 import { DailyCandles } from './DailyCandles'
 import type { DailyBar } from '../shared/dailyBars'
 
@@ -188,12 +189,10 @@ function MacroSpotlight({ quote, bars, redUp, onClose }: { quote: MacroQuote; ba
 
 export const MacroView = memo(function MacroView({
   macro,
-  redUp,
-  now
+  redUp
 }: {
   macro: MacroState
   redUp: boolean
-  now: number
 }) {
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const insights = useMemo(() => computeMacroInsights(macro.quotes), [macro.quotes])
@@ -201,7 +200,6 @@ export const MacroView = memo(function MacroView({
   const energyVol = useMemo(() => macro.quotes.filter(q => q.group === 'energy_vol'), [macro.quotes])
   const fx = useMemo(() => macro.quotes.filter(q => q.group === 'fx'), [macro.quotes])
   const selected = selectedId ? macro.quotes.find(q => q.id === selectedId) : null
-  const secsLeft = Math.max(0, Math.ceil((macro.next - now) / 1000))
 
   const renderCard = (q: MacroQuote, compact = false, idx = 0) => {
     const tone = macroTone(q.change, redUp)
@@ -303,7 +301,7 @@ export const MacroView = memo(function MacroView({
 
     <div className="page-foot">
       <span>点击任意指标或收益率曲线节点查看近 6 个月日 K · 数据源 {macro.sourceLabel}</span>
-      <span>{macro.busy ? '正在刷新宏观指标…' : `每 30 秒刷新 · ${secsLeft}s`}</span>
+      <span>{macro.busy ? '正在刷新宏观指标…' : <RefreshCountdown next={macro.next} />}</span>
     </div>
   </div>
 })

@@ -10,6 +10,7 @@ import { SkyView } from './components/SkyView'
 import { moonLight } from './shared/astronomy'
 import type { LucideIcon } from 'lucide-react'
 import { tabs, tabEnabled, tabShortcut, summary, marketSummary, usable, type AgentAction, type Tab, type Command, type Studio } from './shared/studio'
+import type { AstroLocation } from './shared/astroLocation'
 import { SOUND_PRESETS, type BrainwaveId, type SoundId, type SoundPreset } from './shared/soundscape'
 import type { Action, Day, Settings, Snapshot } from './shared/model'
 import { atTime, clock, dayKey, phase, timing } from './shared/time'
@@ -71,12 +72,14 @@ function useCoarseClock() {
 }
 
 const TodayView = memo(function TodayView({
-  settings, days, aiEnabled, quotaRings, quotaCount, marketPulse, viewSwitch, act, finish, go,
+  settings, days, astroLocation, openingAnimations, aiEnabled, quotaRings, quotaCount, marketPulse, viewSwitch, act, finish, go,
   focusTimer, soundPlaying, soundLevels, soundBrainwave, soundBrainwaveLevel,
   onStartFocus, onToggleFocus, onResetFocus, onLabelChange, onToggleSound, onSoundLevel, onApplyPreset, onBrainwave, onBrainwaveLevel, onOpenWrapup
 }: {
   settings: Settings
   days: Record<string, Day>
+  astroLocation: AstroLocation
+  openingAnimations: boolean
   aiEnabled: boolean
   quotaRings: { brand: string; pct?: number }[]
   quotaCount: number
@@ -112,22 +115,50 @@ const TodayView = memo(function TodayView({
     const el = obsRef.current
     if (!el) return
     const rect = el.getBoundingClientRect()
-    const nx = ((e.clientX - rect.left) / rect.width - 0.5) * 2
-    const ny = ((e.clientY - rect.top) / rect.height - 0.5) * 2
-    el.style.setProperty('--px', (-nx * 4.5).toFixed(2) + 'px')
-    el.style.setProperty('--py', (-ny * 3).toFixed(2) + 'px')
+    const rx = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width))
+    const ry = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height))
+    const nx = (rx - 0.5) * 2
+    const ny = (ry - 0.5) * 2
+    const deg = Math.atan2(ry - 0.56, rx - 0.5) * 180 / Math.PI + 90
+    el.style.setProperty('--px', (-nx * 5).toFixed(2) + 'px')
+    el.style.setProperty('--py', (-ny * 3.2).toFixed(2) + 'px')
+    el.style.setProperty('--mx', (rx * 100).toFixed(1) + '%')
+    el.style.setProperty('--my', (ry * 100).toFixed(1) + '%')
+    el.style.setProperty('--glint-deg', deg.toFixed(1) + 'deg')
+    el.style.setProperty('--glint-shift', (nx * 24 + ny * 14).toFixed(1) + '%')
+    el.style.setProperty('--glint-op', '1')
+    el.dataset.mx = rx.toFixed(3)
+    el.dataset.my = ry.toFixed(3)
   }
   const onObsLeave = () => {
     const el = obsRef.current
     if (!el) return
     el.style.setProperty('--px', '0px')
     el.style.setProperty('--py', '0px')
+    el.style.setProperty('--glint-op', '0')
+    delete el.dataset.mx
+    delete el.dataset.my
   }
+
+  const skyWeather = useMemo(() => (
+    soundPlaying
+      ? {
+        rain: soundLevels.rain ?? 0,
+        thunder: soundLevels.thunder ?? 0,
+        wind: soundLevels.wind ?? 0,
+        fire: soundLevels.fire ?? 0
+      }
+      : undefined
+  ), [soundPlaying, soundLevels.rain, soundLevels.thunder, soundLevels.wind, soundLevels.fire])
+
+  const focusProgress = focusTimer.running || focusTimer.remainingSec < focusTimer.totalSec
+    ? Math.max(0, Math.min(1, 1 - focusTimer.remainingSec / Math.max(1, focusTimer.totalSec)))
+    : undefined
 
   return <main className="main-scroll">
     <section ref={obsRef} className="observatory" onMouseMove={onObsMove} onMouseLeave={onObsLeave}>
       <div className="landscape" aria-hidden="true" />
-      <ObservatorySky atmosphere={atmosphere} />
+      <ObservatorySky atmosphere={atmosphere} loc={astroLocation} weather={skyWeather} />
       <div className="masthead"><div><h1>今日余额</h1><p>{dateText}</p></div>
         <div className="masthead-right">
           {viewSwitch}
@@ -137,7 +168,7 @@ const TodayView = memo(function TodayView({
       <div className="stage"><AnimatePresence initial={false} mode="wait"><motion.div key={settings.view}
         initial={{ opacity: 0, y: 6, scale: 0.985 }} animate={{ opacity: 1, y: 0, scale: 1 }} exit={{ opacity: 0, y: -6, scale: 0.985 }}
         transition={{ duration: 0.16, ease: EASE_SILK }}>
-        {settings.view === 'halo' ? <Dial t={t} now={now} deadline={settings.deadline} atmosphere={atmosphere} hero />
+        {settings.view === 'halo' ? <Dial t={t} now={now} deadline={settings.deadline} atmosphere={atmosphere} hero openingEnabled={openingAnimations} focusProgress={focusProgress} />
           : <Matrix t={t} now={now} deadline={settings.deadline} />}
       </motion.div></AnimatePresence></div>
     </section>
@@ -587,7 +618,20 @@ export default function App() {
       {mini ? <MiniShell settings={settings} days={days} restore={() => switchMini(false)} alert={miniAlert} focus={focusTimer} soundPlaying={soundPlaying} /> : <>
         <header className="toolbar" onDoubleClick={e => { if (!(e.target as HTMLElement).closest('button,nav,.more-menu')) void window.until.maximize() }}>
           <Brand />
-          {wide && <span className="crumb">工作台 <ChevronRight size={12} /> {prefs ? '设置' : tabs[tab]}</span>}
+          {wide && (
+            <span className="crumb">
+              <button
+                type="button"
+                className="crumb-home"
+                onClick={() => go('today', true)}
+                title="返回今日工作台"
+              >
+                工作台
+              </button>
+              <ChevronRight size={12} />
+              <span>{prefs ? '设置' : tabs[tab]}</span>
+            </span>
+          )}
           <nav aria-label="窗口控制">
             <Tool icon={CmdIcon} name="指令浮岛 (Alt+Space / Ctrl+K)" selected={paletteOpen} click={() => setPaletteOpen(v => !v)} />
             <Tool icon={wide ? PanelLeftClose : PanelLeftOpen} name={wide ? '收起为专注态' : '展开工作台'} click={() => { if (wide) collapseToFocus(); else go('today', true) }} />
@@ -681,7 +725,7 @@ export default function App() {
                   ? <SettingsPanel settings={settings} act={act} back={() => setPrefs(false)}><StudioSettings config={studio.config} send={command} /></SettingsPanel>
                   : tab === 'today'
                     ? <TodayView
-                      settings={settings} days={days} aiEnabled={studio.config.aiEnabled} quotaRings={quotaRings} quotaCount={total.count} marketPulse={marketPulse}
+                      settings={settings} days={days} astroLocation={studio.config.astroLocation} openingAnimations={studio.config.openingAnimations !== false} aiEnabled={studio.config.aiEnabled} quotaRings={quotaRings} quotaCount={total.count} marketPulse={marketPulse}
                       viewSwitch={viewSwitch}
                       act={act} finish={finish} go={go}
                       focusTimer={focusTimer} soundPlaying={soundPlaying} soundLevels={soundLevels}
@@ -695,7 +739,7 @@ export default function App() {
                     : tab === 'market'
                       ? <MarketPage studio={studio} send={command} notify={setMessage} />
                       : tab === 'system'
-                        ? <SystemPage studio={studio} notify={setMessage} />
+                        ? <SystemPage telemetry={studio.telemetry} openingEnabled={studio.config.openingAnimations !== false} notify={setMessage} />
                         : tab === 'quota'
                           ? <QuotaPage studio={studio} send={command} />
                           : tab === 'search'

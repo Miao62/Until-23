@@ -54,7 +54,8 @@ export function StudioSettings({ config, send }: { config: Config; send: Dispatc
       ['everythingEnabled', '使用已安装的 Everything 全盘索引'],
       ['tray', '关闭窗口时留在托盘'],
       ['stayStudio', '工作台内点「今日」保持展开'],
-      ['redUp', '市场仪表盘使用红涨绿跌']
+      ['redUp', '市场仪表盘使用红涨绿跌'],
+      ['openingAnimations', '启用模块开场动画']
     ] as const).map(([k, text]) => (
       <div className="pref-row" key={k}>
         <span>{text}</span>
