@@ -15,6 +15,7 @@ import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import {
   accountKeyFromMeta,
+  activeCodexReading,
   chooseActiveAccountId,
   emptyCodexAccountsState,
   parseCodexAuthMeta,
@@ -24,7 +25,7 @@ import {
   type CodexAccountsState
 } from '../../src/shared/codexAccounts'
 import { parseCodex } from '../../src/shared/parsers'
-import type { Limit, Studio } from '../../src/shared/studio'
+import type { Limit, Reading, Studio } from '../../src/shared/studio'
 import { diagnostic, run } from './process'
 import { cliEnv } from './proxyHelper'
 
@@ -88,20 +89,24 @@ export class CodexAccountService {
   private indexPath: string
   private profiles: StoredProfile[] = []
   private autoRestart = true
+  private unbound: Reading = {}
+  private pending?: { importing: boolean; task: Promise<void> }
+  private queries = new Map<string, symbol>()
+
+  get reading(): Reading { return activeCodexReading(this.state, this.unbound) }
 
   constructor(
     dataDir: string,
     private paths: () => Promise<Studio['cli']>,
     private changed: () => void,
-    private onSwitched?: () => void,
-    autoSyncOnInit = true
+    private enabled = false
   ) {
     this.storeDir = join(dataDir, 'codex-accounts')
     this.profilesDir = join(this.storeDir, 'profiles')
     this.indexPath = join(this.storeDir, 'index.json')
-    if (autoSyncOnInit) {
+    if (this.enabled) {
       this.loadStore()
-      this.syncLocalSources(true)
+      this.syncLocalSources(false)
       this.rebuildState()
     }
   }
@@ -260,6 +265,7 @@ export class CodexAccountService {
   private rebuildState() {
     const liveMeta = this.readLiveMeta()
     const activeId = chooseActiveAccountId(this.profiles, liveMeta)
+    if (activeId || this.state.activeId) this.unbound = {}
     const accounts: CodexAccountReading[] = this.profiles.map(p => ({
       id: p.id,
       ...(p.accountId ? { accountId: p.accountId } : {}),
@@ -281,71 +287,91 @@ export class CodexAccountService {
     }
   }
 
+  private async readLimits(codexExe: string, env: NodeJS.ProcessEnv, signal: AbortSignal): Promise<Reading> {
+    let result: Reading | undefined
+    let ready = false
+    await run(codexExe, ['app-server'], {
+      env, signal, timeout: 45_000,
+      start: { id: 1, method: 'initialize', params: { clientInfo: { name: 'until23', version: '2.0' } } },
+      protocol: (line, send, finish) => {
+        if (!line.trim()) return
+        const m = JSON.parse(line)
+        if (m.id !== 1 && m.id !== 2) return
+        if (m.error) throw Error('Codex 账号额度查询失败，请检查登录状态')
+        if (m.id === 1 && !ready) {
+          ready = true
+          send({ method: 'initialized' })
+          send({ id: 2, method: 'account/rateLimits/read' })
+        }
+        if (m.id === 2 && ready) {
+          result = parseCodex(m.result)
+          finish()
+        }
+      }
+    })
+    if (!result || (!result.five && !result.week)) throw Error('Codex 进程未返回额度')
+    return { ...result, at: Date.now() }
+  }
+
   private async querySingleProfile(
     codexExe: string,
     profile: StoredProfile,
     baseEnv: NodeJS.ProcessEnv,
     signal: AbortSignal
   ) {
-    const pDir = this.profileDir(profile.id)
-    const pAuth = this.profileAuthPath(profile.id)
-    if (!existsSync(pAuth)) {
-      profile.error = '缺少登录凭证文件'
-      return
-    }
+    const id = profile.id
+    const active = this.state.activeId === id
+    const token = Symbol()
+    this.queries.set(id, token)
+    const current = () => !signal.aborted && this.queries.get(id) === token &&
+      this.profiles.includes(profile) && (!active || chooseActiveAccountId(this.profiles, this.readLiveMeta()) === id)
+    const pAuth = active ? this.liveAuthPath : this.profileAuthPath(id)
     try {
-      let result: ReturnType<typeof parseCodex> | undefined
-      let ready = false
-      await run(codexExe, ['app-server'], {
-        env: { ...baseEnv, CODEX_HOME: pDir },
-        signal,
-        timeout: 45_000,
-        start: { id: 1, method: 'initialize', params: { clientInfo: { name: 'until23', version: '2.0' } } },
-        protocol: (line, send, finish) => {
-          if (!line.trim()) return
-          const m = JSON.parse(line)
-          if (m.id !== 1 && m.id !== 2) return
-          if (m.error) throw Error('Codex 账号额度查询失败，请检查登录状态')
-          if (m.id === 1 && !ready) {
-            ready = true
-            send({ method: 'initialized' })
-            send({ id: 2, method: 'account/rateLimits/read' })
-          }
-          if (m.id === 2 && ready) {
-            result = parseCodex(m.result)
-            finish()
-          }
-        }
-      })
-      if (!result) throw Error('Codex 进程未返回额度')
+      if (!existsSync(pAuth)) throw Error('缺少登录凭证文件')
+      const result = await this.readLimits(codexExe, { ...baseEnv, CODEX_HOME: dirname(pAuth) }, signal)
+      if (!current()) return
       profile.five = result.five
       profile.week = result.week
       if (result.plan) profile.plan = result.plan
-      profile.at = Date.now()
+      profile.at = result.at
       profile.error = undefined
 
-      // Re-read metadata in case app-server refreshed JWT tokens inside isolated profile dir
-      const refreshedMeta = parseCodexAuthMeta(readFileSync(pAuth, 'utf8'))
+      // Metadata is optional. A transient metadata read must not invalidate fresh limits.
+      let refreshedMeta: CodexAccountMeta | null = null
+      try { refreshedMeta = parseCodexAuthMeta(readFileSync(pAuth, 'utf8')) } catch { /* optional */ }
       if (refreshedMeta) {
         if (refreshedMeta.plan) profile.plan = refreshedMeta.plan
         if (refreshedMeta.activeUntil) profile.activeUntil = refreshedMeta.activeUntil
-        if (refreshedMeta.lastRefresh) profile.lastRefresh = refreshedMeta.lastRefresh
+        if (!active && refreshedMeta.lastRefresh) profile.lastRefresh = refreshedMeta.lastRefresh
         if (refreshedMeta.email) {
           profile.email = refreshedMeta.email
           profile.displayName = refreshedMeta.email
         }
       }
     } catch (e) {
-      profile.error = diagnostic(e)
+      if (current()) profile.error = diagnostic(e)
+    } finally {
+      if (this.queries.get(id) === token) this.queries.delete(id)
     }
   }
 
-  async refresh(includeExternal = false) {
-    if (this.state.busy || this.stopSignal.signal.aborted) return
+  refresh(includeExternal = false): Promise<void> {
+    if (!this.enabled || this.stopSignal.signal.aborted || this.state.switchingId || this.state.adding) return Promise.resolve()
+    if (this.pending) {
+      const pending = this.pending
+      return includeExternal && !pending.importing ? pending.task.then(() => this.refresh(true)) : pending.task
+    }
+    const task = Promise.resolve().then(() => this.collect(includeExternal)).finally(() => {
+      this.pending = undefined
+    })
+    this.pending = { importing: includeExternal, task }
+    return task
+  }
+
+  private async collect(includeExternal: boolean) {
+    if (this.state.switchingId || this.state.adding || this.stopSignal.signal.aborted) return
     this.state.busy = true
     this.state.error = ''
-    this.changed()
-
     try {
       const added = this.syncLocalSources(includeExternal)
       if (includeExternal) {
@@ -355,31 +381,36 @@ export class CodexAccountService {
       }
       this.rebuildState()
       this.changed()
-
-      if (!this.profiles.length) return
       const paths = await this.paths()
-      if (!paths.codex) {
-        this.state.error = '未找到 codex.exe，请在设置中配置路径'
-        return
+      if (!paths.codex) throw Error('未找到 codex.exe，请在设置中配置路径')
+      const signal = this.stopSignal.signal
+      const env = await cliEnv(false, signal)
+      const jobs = this.profiles.map(async profile => {
+        await this.querySingleProfile(paths.codex, profile, env, signal)
+        this.rebuildState()
+        this.changed()
+      })
+      // An unrecognised local account may still provide quota via the desktop CLI.
+      if (!this.state.activeId) {
+        jobs.push(this.readLimits(paths.codex, env, signal).then(row => {
+          this.unbound = row
+        }).catch(e => { this.unbound = { error: diagnostic(e) } }))
       }
-      const env = await cliEnv(false, this.stopSignal.signal)
-      await Promise.all(
-        this.profiles.map(async profile => {
-          await this.querySingleProfile(paths.codex, profile, env, this.stopSignal.signal)
-          this.rebuildState()
-          this.changed()
-        })
-      )
+      await Promise.all(jobs)
       this.state.updatedAt = Date.now()
       this.saveStore()
     } catch (e) {
-      this.state.error = diagnostic(e)
+      const error = diagnostic(e)
+      this.state.error = error
+      this.unbound = { error }
+      for (const profile of this.profiles) profile.error = error
     } finally {
       this.state.busy = false
       this.rebuildState()
       this.changed()
     }
   }
+
 
   private async restartCodexDesktop(): Promise<'restarted' | 'not-running' | 'failed'> {
     if (process.platform !== 'win32') return 'not-running'
@@ -410,6 +441,7 @@ export class CodexAccountService {
   }
 
   async switchAccount(id: string) {
+    if (this.pending) await this.pending.task
     if (this.state.switchingId || this.state.adding || this.stopSignal.signal.aborted) return
     const target = this.profiles.find(p => p.id === id)
     if (!target) throw Error('未找到目标 Codex 账号')
@@ -436,6 +468,8 @@ export class CodexAccountService {
         throw Error('目标账号凭证文件损坏，已取消切换')
       }
       atomicWriteFile(this.liveAuthPath, raw)
+      this.rebuildState()
+      this.changed()
 
       // 3. Auto-restart Codex Desktop if enabled and currently running
       if (this.autoRestart) {
@@ -455,14 +489,16 @@ export class CodexAccountService {
       this.rebuildState()
       this.changed()
 
-      // 4. Refresh main QuotaService ChatGPT card + refresh target profile reading
-      this.onSwitched?.()
-      const paths = await this.paths()
-      if (paths.codex) {
+      // Refresh the selected profile once. Its result also drives the header and tray.
+      try {
+        const paths = await this.paths()
+        if (!paths.codex) throw Error('未找到 codex.exe，请在设置中配置路径')
         const env = await cliEnv(false, this.stopSignal.signal)
         await this.querySingleProfile(paths.codex, target, env, this.stopSignal.signal)
-        this.saveStore()
+      } catch (e) {
+        target.error = diagnostic(e)
       }
+      this.saveStore()
     } catch (e) {
       this.state.error = diagnostic(e)
       throw e
@@ -474,6 +510,7 @@ export class CodexAccountService {
   }
 
   async addAccount() {
+    if (this.pending) await this.pending.task
     if (this.state.adding || this.state.switchingId || this.stopSignal.signal.aborted) return
     const paths = await this.paths()
     if (!paths.codex) throw Error('未找到 codex.exe，请在设置中配置路径')

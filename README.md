@@ -1,6 +1,14 @@
-# Until 23 Community · 天穹工作台 (v5.0.0)
+# Until 23 Community · 天穹工作台 (v5.1.4)
 
-Windows x64 桌面工作台。下载社区版 `Setup.exe`，双击安装并打开「Until 23 Community」。使用已编译的安装包无需安装 Node.js、Git 或配置 API Key。
+Windows x64 桌面工作台。下载 [5.1.4 社区版安装包](https://github.com/Miao62/Until-23/releases/download/v5.1.4/Until.23.Community.Setup.5.1.4.exe)，双击安装并打开「Until 23 Community」。使用已编译的安装包无需安装 Node.js、Git 或配置 API Key。
+
+## 5.1.4 更新
+
+- 市场页可见时，BTC 全天按秒请求报价。其他行情按各市场常规交易时段加快刷新，离开市场页后恢复低频更新。实际报价频率取决于数据源和网络。特殊休市日和临时调整暂未单独适配。
+- 修复「我的 ETF」手动录入和粘贴 CSV 面板被截断的问题。小窗口中可滚动查看完整表单。
+- 启用 AI 后，Codex 额度卡和当前账号行共用同一份读数。重叠的刷新请求会合并，其他账号仍各自更新。
+- 日落复盘支持选择内容、预览 Markdown 和填写明日计划。默认只包含目标和专注记录。
+- 用量统计移到后台执行。工作台只同步有变化的数据，减少启动和高频刷新时的界面开销。
 
 ## 核心模块
 

@@ -232,6 +232,105 @@ function prefersReducedMotion(): boolean {
   return typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
 }
 
+function formatLiveSummary(quotes: MarketQuote[]): string {
+  const live = quotes.filter(q => q.streaming && !q.error)
+  if (!live.length) return ''
+  const ids = new Set(live.map(q => q.id))
+  const parts: string[] = []
+  if (ids.has('btc')) parts.push('BTC')
+  const futIds = (['spx', 'ndx', 'gold', 'silver'] as const).filter(id => ids.has(id))
+  if (futIds.length === 4) parts.push('外盘期货')
+  else parts.push(...futIds.map(id => live.find(q => q.id === id)!.name.replace(' 期货', '')))
+  if (ids.has('sse') && ids.has('chinext')) parts.push('A股')
+  else {
+    if (ids.has('sse')) parts.push('上证')
+    if (ids.has('chinext')) parts.push('创业板')
+  }
+  if (ids.has('hsi')) parts.push('恒生')
+  const latest = Math.max(...live.map(q => q.at ?? 0))
+  return '按秒同步 · ' + parts.join(' / ') + (latest ? ' · ' + new Date(latest).toLocaleTimeString('en-GB') : '')
+}
+
+const MarketCard = memo(function MarketCard({
+  q,
+  index,
+  bars,
+  redUp,
+  isSel,
+  hasAlert,
+  onSelect
+}: {
+  q: MarketQuote
+  index: number
+  bars?: DailyBar[]
+  redUp: boolean
+  isSel: boolean
+  hasAlert: boolean
+  onSelect: (id: string) => void
+}) {
+  const prevPriceRef = useRef<number | undefined>(q.price)
+  const [tickDir, setTickDir] = useState<'up' | 'down' | null>(null)
+
+  useEffect(() => {
+    const prev = prevPriceRef.current
+    prevPriceRef.current = q.price
+    if (!q.streaming || prev === undefined || q.price === undefined || prev === q.price) return
+    setTickDir(q.price > prev ? 'up' : 'down')
+    const timer = setTimeout(() => setTickDir(null), 460)
+    return () => clearTimeout(timer)
+  }, [q.price, q.streaming])
+
+  const tone = trendTone(q.changePct, redUp)
+  const rangePct = q.high !== undefined && q.low !== undefined && q.price !== undefined && q.high > q.low
+    ? Math.max(0, Math.min(100, ((q.price - q.low) / (q.high - q.low)) * 100))
+    : 50
+  const col = index % 4
+  const revealDelayMs = Math.min(col, 3 - col) * 32 + (index >= 4 ? 16 : 0)
+  const tickCls = tickDir
+    ? (tickDir === 'up' ? (redUp ? ' tick-red' : ' tick-green') : (redUp ? ' tick-green' : ' tick-red'))
+    : ''
+
+  return <button
+    type="button"
+    data-mkt-idx={index}
+    className={'mkt-card' + (isSel ? ' selected' : '')}
+    style={{ '--reveal-delay': `${revealDelayMs}ms` } as CSSProperties}
+    onClick={() => onSelect(q.id)}
+  >
+    <header>
+      <div className="mkt-title">
+        <strong>{q.name}</strong>
+        <small>{q.symbol} · 日 K</small>
+      </div>
+      <div className="mkt-head-right">
+        {hasAlert && <BellRing size={11} className="mkt-bell-on" aria-label="已设价格预警" />}
+        <span
+          className={'mkt-tag' + (q.streaming ? ' is-live' : '')}
+          title={(q.error ? '报价中断，正在重试' : q.streaming ? (q.id === 'btc' ? 'BTC 全天按秒请求' : '交易时段按秒请求') : q.live ? '等待按秒报价' : '休市时段，常规间隔更新') +
+            (q.at ? ' · 最近收到 ' + new Date(q.at).toLocaleTimeString('en-GB') : '')}
+        >
+          {q.streaming && <i className="mkt-live-dot" aria-hidden="true" />}
+          {q.tag}
+        </span>
+      </div>
+    </header>
+    <div className="mkt-price-row">
+      <b className={'mkt-price' + tickCls}>{fmtPrice(q.price, q.decimals)}</b>
+      <span className={'mkt-pill ' + tone}>{fmtSigned(q.changePct, 2, '%')}</span>
+    </div>
+    <div className="mkt-spark">
+      <DailyCandles bars={bars} redUp={redUp} decimals={q.decimals} compact />
+    </div>
+    <footer>
+      <span>{fmtSigned(q.change, q.decimals)}</span>
+      <div className="mkt-range" title={`日内区间 ${fmtPrice(q.low, q.decimals)} – ${fmtPrice(q.high, q.decimals)}`}>
+        <i style={{ left: rangePct + '%' }} />
+      </div>
+      <span className="mkt-hl">{q.error ? (q.price !== undefined ? '缓存 · 重试中' : '重试中') : (q.currency || 'USD')}</span>
+    </footer>
+  </button>
+})
+
 export const MarketPage = memo(function MarketPage({ studio: s, send, notify }: { studio: Studio; send: Dispatch; notify?: (msg: string) => void }) {
   const [view, setView] = useState<MarketViewId>('global')
   const [viewDir, setViewDir] = useState(1)
@@ -243,6 +342,10 @@ export const MarketPage = memo(function MarketPage({ studio: s, send, notify }: 
   const m = s.market
   const redUp = s.config.redUp
   const stats = useMemo(() => marketSummary(m.quotes), [m.quotes])
+  const liveSummary = useMemo(() => formatLiveSummary(m.quotes), [m.quotes])
+  const handleSelectCard = useCallback((id: string) => {
+    setSelectedId(prev => prev === id ? null : id)
+  }, [])
   const selected = selectedId ? m.quotes.find(q => q.id === selectedId) : null
 
   useEffect(() => {
@@ -381,54 +484,23 @@ export const MarketPage = memo(function MarketPage({ studio: s, send, notify }: 
     </AnimatePresence>
 
     <div className="mkt-grid">
-      {m.quotes.map((q, i) => {
-        const tone = trendTone(q.changePct, redUp)
-        const isSel = selectedId === q.id
-        const hasAlert = (m.alerts ?? []).some(a => a.assetId === q.id && a.active)
-        const rangePct = q.high !== undefined && q.low !== undefined && q.price !== undefined && q.high > q.low
-          ? Math.max(0, Math.min(100, ((q.price - q.low) / (q.high - q.low)) * 100))
-          : 50
-        const col = i % 4
-        const revealDelayMs = Math.min(col, 3 - col) * 32 + (i >= 4 ? 16 : 0)
-        return <button
+      {m.quotes.map((q, i) => (
+        <MarketCard
           key={q.id}
-          type="button"
-          data-mkt-idx={i}
-          className={'mkt-card' + (isSel ? ' selected' : '')}
-          style={{ '--reveal-delay': `${revealDelayMs}ms` } as CSSProperties}
-          onClick={() => setSelectedId(isSel ? null : q.id)}
-        >
-          <header>
-            <div className="mkt-title">
-              <strong>{q.name}</strong>
-              <small>{q.symbol} · 日 K</small>
-            </div>
-            <div className="mkt-head-right">
-              {hasAlert && <BellRing size={11} className="mkt-bell-on" aria-label="已设价格预警" />}
-              <span className="mkt-tag">{q.tag}</span>
-            </div>
-          </header>
-          <div className="mkt-price-row">
-            <b className="mkt-price">{fmtPrice(q.price, q.decimals)}</b>
-            <span className={'mkt-pill ' + tone}>{fmtSigned(q.changePct, 2, '%')}</span>
-          </div>
-          <div className="mkt-spark">
-            <DailyCandles bars={m.daily?.[q.id]} redUp={redUp} decimals={q.decimals} compact />
-          </div>
-          <footer>
-            <span>{fmtSigned(q.change, q.decimals)}</span>
-            <div className="mkt-range" title={`日内区间 ${fmtPrice(q.low, q.decimals)} – ${fmtPrice(q.high, q.decimals)}`}>
-              <i style={{ left: rangePct + '%' }} />
-            </div>
-            <span className="mkt-hl">{q.error ? '重试中' : (q.currency || 'USD')}</span>
-          </footer>
-        </button>
-      })}
+          q={q}
+          index={i}
+          bars={m.daily?.[q.id]}
+          redUp={redUp}
+          isSel={selectedId === q.id}
+          hasAlert={(m.alerts ?? []).some(a => a.assetId === q.id && a.active)}
+          onSelect={handleSelectCard}
+        />
+      ))}
     </div>
 
     <div className="page-foot">
       <span>点击行情卡片查看逐日开高低收 · 数据源 {m.sourceLabel || '双通道实时行情'}</span>
-      <span>{m.busy ? '正在刷新行情…' : <RefreshCountdown next={m.next} />}</span>
+      <span>{liveSummary ? <span className="mkt-live-foot"><i className="mkt-live-dot" aria-hidden="true" />{liveSummary}</span> : m.quotes.some(q => q.live && q.error) ? '按秒报价重连中' : m.busy ? '正在刷新行情…' : <RefreshCountdown next={m.next} />}</span>
     </div>
         </div>}
       </motion.div>
@@ -755,7 +827,7 @@ export const SearchPage = memo(function SearchPage({ studio: s, send, copy, focu
 
   useEffect(() => {
     setActiveIdx(0)
-  }, [st.items])
+  }, [st.resultRevision])
 
   const activeItem = st.items[activeIdx]
 

@@ -4,6 +4,12 @@ import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { coversSixMonths, krakenDaily, recentDailyBars, sinaDaily, tencentDaily, yahooDaily, type DailyBar } from '../../src/shared/dailyBars'
 import {
+  isAssetMarketOpen,
+  openLiveAssetIds,
+  parseBinanceBtcTicker,
+  parseKrakenBtcTicker
+} from '../../src/shared/marketHours'
+import {
   MARKET_ASSETS,
   parseKrakenBtc,
   parseSinaLines,
@@ -15,8 +21,11 @@ import {
   type MarketState
 } from '../../src/shared/studio'
 
-const ACTIVE_INTERVAL_MS = 30_000
+const ACTIVE_INTERVAL_MS = 60_000
 const IDLE_INTERVAL_MS = 120_000
+const LIVE_TICK_MS = 1_000
+
+const BTC_ASSET = MARKET_ASSETS.find(a => a.id === 'btc')!
 
 function initialQuote(asset: MarketAssetDef): MarketQuote {
   return {
@@ -28,26 +37,24 @@ function initialQuote(asset: MarketAssetDef): MarketQuote {
     tag: asset.tag,
     decimals: asset.decimals,
     currency: asset.currency,
+    live: isAssetMarketOpen(asset.id),
     points: [],
     times: []
   }
 }
 
 async function fetchWithTimeout(url: string, headers: Record<string, string>, ms = 6500): Promise<Response> {
-  const controller = new AbortController()
-  const timer = setTimeout(() => controller.abort(), ms)
-  try {
-    return await net.fetch(url, { signal: controller.signal, headers })
-  } finally {
-    clearTimeout(timer)
-  }
+  // Keep the deadline effective while reading the response body too.
+  return net.fetch(url, { signal: AbortSignal.timeout(ms), headers, cache: 'no-store' })
 }
 
 async function fetchYahooAsset(asset: MarketAssetDef): Promise<MarketQuote> {
   const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(asset.symbol)}?interval=15m&range=1d`
   const res = await fetchWithTimeout(url, { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36' }, 6000)
   if (!res.ok) throw new Error('HTTP ' + res.status)
-  return parseYahooChart(asset, await res.json())
+  const quote = parseYahooChart(asset, await res.json())
+  if (!Number.isFinite(quote.price) || quote.price! <= 0) throw Error('无有效报价')
+  return { ...quote, source: 'yahoo' }
 }
 
 async function dailyJson(url: string, referer?: string) {
@@ -78,12 +85,17 @@ async function fetchDailyBars(asset: MarketAssetDef): Promise<DailyBar[]> {
   return secondary.length > primary.length ? secondary : primary
 }
 
-async function fetchSinaFallback(prevMap: Map<string, MarketQuote>): Promise<Map<MarketAssetId, MarketQuote>> {
-  const codes = MARKET_ASSETS.map(a => a.sina).filter(Boolean).join(',')
+async function fetchSinaSubset(
+  assets: readonly MarketAssetDef[],
+  prevMap: Map<string, MarketQuote>,
+  timeoutMs = 3500
+): Promise<Map<MarketAssetId, MarketQuote>> {
+  const codes = assets.map(a => a.sina).filter(Boolean).join(',')
+  if (!codes) return new Map()
   const res = await fetchWithTimeout(
     `https://hq.sinajs.cn/list=${codes}`,
     { 'User-Agent': 'Mozilla/5.0', Referer: 'https://finance.sina.com.cn/' },
-    6000
+    timeoutMs
   )
   if (!res.ok) throw new Error('Sina HTTP ' + res.status)
   const buf = Buffer.from(await res.arrayBuffer())
@@ -92,15 +104,51 @@ async function fetchSinaFallback(prevMap: Map<string, MarketQuote>): Promise<Map
   return parseSinaLines(text, prevMap)
 }
 
+async function fetchLiveBtcTicker(prev?: MarketQuote, timeoutMs = 2600): Promise<MarketQuote> {
+  try {
+    const res = await fetchWithTimeout(
+      'https://data-api.binance.vision/api/v3/ticker/24hr?symbol=BTCUSDT',
+      { 'User-Agent': 'Mozilla/5.0' },
+      timeoutMs
+    )
+    if (!res.ok) throw new Error('Binance HTTP ' + res.status)
+    return parseBinanceBtcTicker(BTC_ASSET, await res.json(), prev)
+  } catch {
+    const res = await fetchWithTimeout(
+      'https://api.kraken.com/0/public/Ticker?pair=XBTUSD',
+      { 'User-Agent': 'Mozilla/5.0' },
+      timeoutMs
+    )
+    if (!res.ok) throw new Error('Kraken HTTP ' + res.status)
+    return parseKrakenBtcTicker(BTC_ASSET, await res.json(), prev)
+  }
+}
+
 async function fetchKrakenBtcFallback(): Promise<MarketQuote> {
-  const btcAsset = MARKET_ASSETS.find(a => a.id === 'btc')!
   const res = await fetchWithTimeout(
     'https://api.kraken.com/0/public/OHLC?pair=XBTUSD&interval=15',
     { 'User-Agent': 'Mozilla/5.0' },
     7000
   )
   if (!res.ok) throw new Error('Kraken HTTP ' + res.status)
-  return parseKrakenBtc(btcAsset, await res.json())
+  return parseKrakenBtc(BTC_ASSET, await res.json())
+}
+
+function sourceDisplayName(source?: MarketQuote['source']): string | null {
+  if (source === 'binance') return 'Binance'
+  if (source === 'kraken') return 'Kraken'
+  if (source === 'sina') return '新浪直连'
+  if (source === 'yahoo') return 'Yahoo'
+  return null
+}
+
+function summarizeSources(quotes: MarketQuote[]): string {
+  const names = new Set<string>()
+  for (const q of quotes) {
+    const label = sourceDisplayName(q.source)
+    if (label && !q.error) names.add(label)
+  }
+  return names.size ? Array.from(names).join(' + ') : '连接重试中'
 }
 
 export class MarketService {
@@ -110,10 +158,17 @@ export class MarketService {
     busy: false,
     updatedAt: 0,
     next: Date.now() + ACTIVE_INTERVAL_MS,
-    sourceLabel: '双通道实时行情'
+    sourceLabel: '双通道实时行情',
+    liveIds: openLiveAssetIds(MARKET_ASSETS)
   }
   private alertsFile?: string
   private timer?: NodeJS.Timeout
+  private liveTimer?: NodeJS.Timeout
+  private generation = 0
+  private feeds = {
+    btc: { busy: false, retryAt: 0, failures: 0 },
+    sina: { busy: false, retryAt: 0, failures: 0 }
+  }
   private active = false
   private closed = false
   private dailyNext = new Map<MarketAssetId, number>()
@@ -181,7 +236,7 @@ export class MarketService {
     for (const alert of this.state.alerts) {
       if (!alert.active) continue
       const q = quotes.find(item => item.id === alert.assetId)
-      if (!q || q.price === undefined) continue
+      if (!q || q.error || q.price === undefined || !Number.isFinite(q.price)) continue
       const hit = alert.direction === 'above' ? q.price >= alert.target : q.price <= alert.target
       if (hit) {
         alert.active = false
@@ -200,15 +255,97 @@ export class MarketService {
     if (dirty) this.saveAlerts()
   }
 
+  // The clock never awaits I/O. Each feed owns a single in-flight request
+  // and its own retry window, so an outage cannot block the other feed.
+  private liveTick() {
+    if (!this.active || this.closed) return
+    const now = Date.now()
+    const ids = openLiveAssetIds(MARKET_ASSETS, now)
+    const open = new Set(ids)
+    let changed = false
+    this.state.quotes = this.state.quotes.map(q => {
+      const live = open.has(q.id)
+      const stale = q.streaming && q.at !== undefined && now - q.at >= 5_000
+      if (q.live === live && !stale) return q
+      changed = true
+      return { ...q, live, streaming: false, error: stale && live ? '行情延迟，正在重试' : q.error }
+    })
+    this.state.liveIds = ids
+    if (changed) this.changed()
+    const traditional = MARKET_ASSETS.filter(a => a.sina && open.has(a.id))
+    void this.pollFeed('btc', [BTC_ASSET])
+    if (traditional.length) void this.pollFeed('sina', traditional)
+  }
+
+  private async pollFeed(key: 'btc' | 'sina', assets: readonly MarketAssetDef[]) {
+    const feed = this.feeds[key]
+    const started = Date.now()
+    if (feed.busy || started < feed.retryAt) return
+    feed.busy = true
+    const generation = this.generation
+    const previous = new Map(this.state.quotes.map(q => [q.id, q]))
+    const result = new Map<MarketAssetId, MarketQuote>()
+    try {
+      if (key === 'btc') {
+        result.set('btc', await fetchLiveBtcTicker(previous.get('btc'), 2300))
+      } else {
+        const data = await fetchSinaSubset(assets, previous, 2400)
+        for (const a of assets) {
+          const q = data.get(a.id)
+          if (q) result.set(a.id, q)
+        }
+      }
+    } catch {
+      // Missing symbols are handled individually below. Keep their last price for reference.
+    } finally {
+      feed.busy = false
+    }
+    if (this.closed || !this.active || generation !== this.generation) return
+    const now = Date.now()
+    feed.failures = result.size ? 0 : feed.failures + 1
+    feed.retryAt = result.size ? 0 : now + Math.min(8_000, 1_500 * feed.failures)
+    const fresh: MarketQuote[] = []
+    let changed = false
+    this.state.quotes = this.state.quotes.map(q => {
+      if (!assets.some(a => a.id === q.id) || !isAssetMarketOpen(q.id, now)) return q
+      if (q !== previous.get(q.id) && q.at !== undefined && q.at > started && !q.error) return q
+      const hit = result.get(q.id)
+      if (!hit) {
+        if (q.error && !q.streaming) return q
+        changed = true
+        return { ...q, live: true, streaming: false, error: '暂未收到报价' }
+      }
+      changed = true
+      const next = { ...hit, live: true, streaming: true }
+      fresh.push(next)
+      return next
+    })
+    if (!changed) return
+    if (fresh.length) {
+      this.state.updatedAt = now
+      this.evaluateAlerts(fresh)
+    }
+    this.state.sourceLabel = summarizeSources(this.state.quotes)
+    this.changed()
+  }
+
   setActive(active: boolean) {
-    if (this.active === active) return
+    if (this.active === active || this.closed) return
     this.active = active
+    this.generation++
+    clearInterval(this.liveTimer)
+    this.liveTimer = undefined
+    this.state.quotes = this.state.quotes.map(q => ({ ...q, streaming: false }))
     this.schedule()
-    if (active) void this.refreshDaily()
-    if (active && (!this.state.updatedAt || Date.now() - this.state.updatedAt > 20_000)) {
-      void this.refresh(false)
+    if (active) {
+      for (const f of Object.values(this.feeds)) { f.failures = 0; f.retryAt = 0 }
+      this.liveTick()
+      this.liveTimer = setInterval(() => this.liveTick(), LIVE_TICK_MS)
+      void this.refreshDaily()
+      if (!this.state.updatedAt || Date.now() - this.state.updatedAt > 20_000) void this.refresh(false)
     }
   }
+
 
   schedule() {
     clearTimeout(this.timer)
@@ -225,57 +362,60 @@ export class MarketService {
     if (this.state.busy) return daily
     this.state.busy = true
     this.changed()
-    const prevMap = new Map<string, MarketQuote>(this.state.quotes.map(q => [q.id, q]))
+    const generation = this.generation
+    const started = Date.now()
+    const previous = new Map<string, MarketQuote>(this.state.quotes.map(q => [q.id, q]))
+    const open = new Set(openLiveAssetIds(MARKET_ASSETS, started))
+    // Foreground ticks own open symbols. The slow pass handles closed markets,
+    // background polling and fallback sources without duplicating live requests.
+    const due = MARKET_ASSETS.filter(a => !this.active || !open.has(a.id) || previous.get(a.id)?.error)
+    const primary = due.filter(a => a.sina && open.has(a.id) && !this.active)
+    const hits = new Map<MarketAssetId, MarketQuote>()
     try {
-      // 1. Try Yahoo Finance in parallel first (richest intraday sparklines when reachable)
-      const yahooAttempt = await Promise.all(
-        MARKET_ASSETS.map(async (asset, idx) => {
-          try {
-            return { ok: true as const, quote: await fetchYahooAsset(asset) }
-          } catch (err) {
-            return { ok: false as const, asset, idx, err: err instanceof Error ? err.message : '连接超时' }
-          }
-        })
-      )
-
-      const results = this.state.quotes.map((prev, i) => {
-        const hit = yahooAttempt[i]
-        return hit.ok ? hit.quote : prev
-      })
-
-      // 2. For any asset Yahoo couldn't reach (e.g. mainland China without proxy), automatically fall back to Sina + Kraken!
-      const missingTrad = yahooAttempt.some(r => !r.ok && r.asset.sina)
-      const missingBtc = yahooAttempt.some(r => !r.ok && r.asset.id === 'btc')
-
-      const [sinaMap, krakenBtc] = await Promise.all([
-        missingTrad ? fetchSinaFallback(prevMap).catch(() => new Map<MarketAssetId, MarketQuote>()) : Promise.resolve(new Map<MarketAssetId, MarketQuote>()),
-        missingBtc ? fetchKrakenBtcFallback().catch(() => null) : Promise.resolve(null)
-      ])
-
-      const sources = new Set<string>()
-      for (let i = 0; i < MARKET_ASSETS.length; i++) {
-        const hit = yahooAttempt[i]
-        const asset = MARKET_ASSETS[i]
-        if (hit.ok) {
-          results[i] = hit.quote
-          sources.add('Yahoo')
-        } else if (asset.id === 'btc' && krakenBtc) {
-          results[i] = krakenBtc
-          sources.add('Kraken')
-        } else if (sinaMap.has(asset.id)) {
-          results[i] = sinaMap.get(asset.id)!
-          sources.add('新浪直连')
-        } else {
-          results[i] = { ...prevMap.get(asset.id)!, error: hit.err }
+      const ticker = async () => {
+        if (!this.active && due.some(a => a.id === 'btc')) {
+          const q = await fetchLiveBtcTicker(previous.get('btc'), 4000).catch(() => null)
+          if (q) hits.set('btc', q)
         }
       }
-
-      if (!this.closed) {
-        this.state.quotes = results
-        this.state.updatedAt = Date.now()
-        this.state.sourceLabel = sources.size ? Array.from(sources).join(' + ') : '连接重试中'
-        this.evaluateAlerts(results)
+      const sina = async (group: readonly MarketAssetDef[]) => {
+        if (!group.length) return
+        const quotes = await fetchSinaSubset(group, previous, 4500).catch(() => null)
+        for (const a of group) {
+          const q = quotes?.get(a.id)
+          if (q) hits.set(a.id, q)
+        }
       }
+      await Promise.all([ticker(), sina(primary)])
+      await Promise.all(due.filter(a => !hits.has(a.id)).map(async a => {
+        const q = await fetchYahooAsset(a).catch(() => null)
+        if (q) hits.set(a.id, q)
+      }))
+      const missing = due.filter(a => !hits.has(a.id))
+      await Promise.all([
+        sina(missing.filter(a => a.sina && !open.has(a.id))),
+        missing.some(a => a.id === 'btc') ? fetchKrakenBtcFallback().then(q => hits.set('btc', q)).catch(() => {}) : undefined
+      ])
+      if (this.closed || this.generation !== generation) return
+      const now = Date.now()
+      const fresh: MarketQuote[] = []
+      const currentIds = openLiveAssetIds(MARKET_ASSETS, now)
+      const currentOpen = new Set(currentIds)
+      this.state.quotes = this.state.quotes.map(q => {
+        if (!due.some(a => a.id === q.id)) return q
+        const live = currentOpen.has(q.id)
+        if (live !== open.has(q.id) || (q !== previous.get(q.id) && q.streaming)) return q
+        const hit = hits.get(q.id)
+        if (!hit) return { ...q, live, streaming: false, error: '连接超时' }
+        const next = { ...hit, live, streaming: false }
+        fresh.push(next)
+        return next
+      })
+      this.state.liveIds = currentIds
+      if (fresh.length) this.state.updatedAt = now
+      this.state.sourceLabel = summarizeSources(this.state.quotes)
+      this.evaluateAlerts(fresh.filter(q => q.live))
+
     } finally {
       if (!this.closed) this.changed()
       await daily
@@ -287,5 +427,7 @@ export class MarketService {
   stop() {
     this.closed = true
     clearTimeout(this.timer)
+    clearInterval(this.liveTimer)
+    this.liveTimer = undefined
   }
 }

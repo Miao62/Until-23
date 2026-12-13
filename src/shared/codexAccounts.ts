@@ -1,4 +1,4 @@
-import type { Limit } from './studio'
+import type { Limit, Reading } from './studio'
 import { formatCodexPlan } from './parsers'
 
 export interface CodexAccountMeta {
@@ -49,6 +49,15 @@ export function emptyCodexAccountsState(): CodexAccountsState {
     error: '',
     updatedAt: 0
   }
+}
+
+// Expose only quota fields to the summary and tray. Never reuse another
+// account's previous values when the active account changes or has no data.
+export function activeCodexReading(state: CodexAccountsState, unbound: Reading = {}): Reading {
+  const account = state.accounts.find(a => a.id === state.activeId)
+  if (!account) return state.activeId ? {} : unbound
+  const { five, week, at, error, plan } = account
+  return { five, week, at, error, plan }
 }
 
 function decodeBase64Url(segment: string): string | undefined {

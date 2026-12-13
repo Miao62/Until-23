@@ -1,9 +1,22 @@
 import { resolve } from 'node:path'
 import { defineConfig } from 'electron-vite'
 import react from '@vitejs/plugin-react'
+import { buildSync } from 'esbuild'
 
 export default defineConfig({
-  main: { build: { rollupOptions: { input: { index: resolve('electron/main.ts') } } } },
+  main: {
+    plugins: [{
+      name: 'until-usage-worker',
+      writeBundle() {
+        buildSync({
+          entryPoints: [resolve('electron/usageWorker.ts')], outfile: resolve('out/main/usage-worker.cjs'),
+          platform: 'node', target: 'node22', format: 'cjs', bundle: true,
+          define: { 'import.meta.url': '__filename' }
+        })
+      }
+    }],
+    build: { rollupOptions: { input: { index: resolve('electron/main.ts') } } }
+  },
   preload: { build: { rollupOptions: { input: { index: resolve('electron/preload.ts') } } } },
   renderer: {
     root: '.',

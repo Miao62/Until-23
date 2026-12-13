@@ -42,49 +42,43 @@ export class Workbench {
   search: SearchService
   clip: ClipboardService
   agent: PaletteAgentService
-  private version = 0
+  private lookup?: { key: string; result: Promise<Studio['cli']> }
+  private delayedStart?: NodeJS.Timeout
+  private started = false
+  private fedStarted = false
   private closed = false
-
-  private makeCodexAccounts(dataDir: string, autoSync: boolean) {
-    return new CodexAccountService(
-      dataDir,
-      () => this.discovery(),
-      this.changed,
-      () => {
-        const active = this.codexAccounts.state.accounts.find(a => a.id === this.codexAccounts.state.activeId)
-        if (active && (active.five || active.week)) {
-          this.quota.state.rows[2] = {
-            ...(active.five ? { five: active.five } : {}),
-            ...(active.week ? { week: active.week } : {}),
-            ...(active.plan ? { plan: active.plan } : {}),
-            at: active.at ?? Date.now()
-          }
-          this.changed()
-        }
-        if (this.config().aiEnabled) void this.quota.refresh()
-      },
-      autoSync
-    )
-  }
 
   constructor(
     private window: () => BrowserWindow,
     private navigate: (tab: Tab, expand?: boolean, focus?: boolean) => void,
-    private changed: () => void
+    private changed: (key: keyof Studio) => void
   ) {
     const dataDir = app.getPath('userData')
-    this.quota = new QuotaService(this.config, () => this.discovery(), changed)
-    this.codexAccounts = this.makeCodexAccounts(dataDir, this.config().aiEnabled)
-    this.usage = new TokenUsageService(dataDir, changed)
-    this.room = new RoundtableService(this.config, this.paths, changed, join(dataDir, 'roundtable'))
-    this.market = new MarketService(changed, dataDir)
-    this.macro = new MacroService(changed)
-    this.fed = new FedMacroService(changed, dataDir)
-    this.portfolio = new PortfolioService(dataDir, changed)
-    this.telemetry = new TelemetryService(this.toolsDir, changed)
-    this.search = new SearchService(this.toolsDir, this.config, changed)
-    this.clip = new ClipboardService(dataDir, changed)
+    const emit = (key: keyof Studio) => () => changed(key)
+    const ai = this.createAiServices(dataDir)
+    this.codexAccounts = ai.accounts
+    this.quota = ai.quota
+    this.usage = ai.usage
+    this.room = new RoundtableService(this.config, this.paths, emit('room'), join(dataDir, 'roundtable'))
+    this.market = new MarketService(emit('market'), dataDir)
+    this.macro = new MacroService(emit('macro'))
+    this.fed = new FedMacroService(emit('fed'), dataDir)
+    this.portfolio = new PortfolioService(dataDir, emit('portfolio'))
+    this.telemetry = new TelemetryService(this.toolsDir, emit('telemetry'))
+    this.search = new SearchService(this.toolsDir, this.config, emit('search'))
+    this.clip = new ClipboardService(dataDir, emit('clip'))
     this.agent = new PaletteAgentService(dataDir)
+  }
+
+  private createAiServices(dataDir: string) {
+    const accounts = new CodexAccountService(dataDir, () => this.discovery(), () => {
+      // Publish both views of the same reading in one IPC batch.
+      this.changed('codexAccounts')
+      this.changed('quota')
+    }, this.config().aiEnabled)
+    const quota = new QuotaService(this.config, () => this.discovery(), () => this.changed('quota'), accounts)
+    const usage = new TokenUsageService(dataDir, () => this.changed('usage'), undefined, true)
+    return { accounts, quota, usage }
   }
 
   get state(): Studio {
@@ -108,12 +102,20 @@ export class Workbench {
     }
   }
 
-  async discovery() {
-    if (!this.config().aiEnabled) return this.cli
-    const id = ++this.version
-    const found = await discover(this.config())
-    if (id === this.version && !this.closed) { this.cli = found; this.changed() }
-    return this.cli
+  async discovery(): Promise<Studio['cli']> {
+    const config = this.config()
+    if (!config.aiEnabled) return this.cli
+    const key = JSON.stringify([config.agy, config.codex])
+    if (this.lookup?.key === key) return this.lookup.result
+    const result: Promise<Studio['cli']> = discover(config).then(found => {
+      if (this.lookup?.result !== result) return this.lookup?.result ?? this.cli
+      if (!this.closed) { this.cli = found; this.changed('cli') }
+      return found
+    }).finally(() => {
+      if (this.lookup?.result === result) this.lookup = undefined
+    })
+    this.lookup = { key, result }
+    return result
   }
 
   syncActivity() {
@@ -123,9 +125,16 @@ export class Workbench {
     this.portfolio.setActive(inStudio && this.tab === 'market')
     this.telemetry.setActive(inStudio && this.tab === 'system')
     if (inStudio && this.tab === 'search') this.search.ensureReady()
-    if (inStudio && this.tab === 'quota' && this.config().aiEnabled) {
+    if (inStudio && this.tab === 'market' && !this.fedStarted) {
+      this.fedStarted = true
+      this.fed.start()
+    }
+    if (!inStudio || !this.config().aiEnabled) return
+    if (this.tab === 'room' && !this.cli.agy && !this.cli.codex) void this.discovery()
+    if (this.tab === 'quota') {
       if (!this.usage.state.busy && Date.now() - this.usage.state.updatedAt > 60_000) void this.usage.refresh()
-      if (!this.codexAccounts.state.busy && Date.now() - this.codexAccounts.state.updatedAt > 90_000) void this.codexAccounts.refresh(false)
+      if (!this.quota.state.busy && !this.codexAccounts.state.busy &&
+          (!this.quota.state.next || Date.now() - this.codexAccounts.state.updatedAt > 90_000)) void this.quota.refresh()
     }
   }
 
@@ -135,17 +144,15 @@ export class Workbench {
   }
 
   start() {
-    if (this.config().aiEnabled) {
-      void this.quota.refresh()
-      void this.codexAccounts.refresh(false)
-      void this.usage.refresh()
-    }
-    void this.market.refresh()
-    void this.macro.refresh()
-    this.fed.start()
-    void this.portfolio.refresh()
-    this.telemetry.warmup()
+    if (this.started || this.closed) return
+    this.started = true
     this.clip.setRecording(this.config().clipboardHistory)
+    this.delayedStart = setTimeout(() => {
+      if (this.closed) return
+      if (!this.market.state.updatedAt) void this.market.refresh(false)
+      if (this.config().aiEnabled && !this.quota.state.next) void this.quota.refresh()
+      if (this.portfolio.state.holdings.length) void this.portfolio.refresh()
+    }, 900)
   }
 
   async command(c: Command) {
@@ -159,33 +166,35 @@ export class Workbench {
       case 'config': {
         const old = this.config()
         this.prefs.patch(c.patch)
-        this.changed()
+        this.changed('config')
         const next = this.config()
         if (old.clipboardHistory !== next.clipboardHistory) this.clip.setRecording(next.clipboardHistory)
-        if (old.aiEnabled && !next.aiEnabled) {
-          const dataDir = app.getPath('userData')
-          this.version++
+        if (old.aiEnabled !== next.aiEnabled) {
+          this.lookup = undefined
           this.cli = { agy: '', codex: '' }
           this.quota.stop()
           this.codexAccounts.stop()
           this.usage.stop()
-          this.quota = new QuotaService(this.config, () => this.discovery(), this.changed)
-          this.codexAccounts = this.makeCodexAccounts(dataDir, false)
-          this.usage = new TokenUsageService(dataDir, this.changed)
-          this.room.pause()
-          this.agent.stop()
-          if (!tabEnabled(this.tab, false)) this.navigate('today')
-        } else if (next.aiEnabled && (!old.aiEnabled || 'agy' in c.patch || 'codex' in c.patch)) {
-          void this.quota.refresh()
-          void this.codexAccounts.refresh(true)
-          void this.usage.refresh()
+          const ai = this.createAiServices(app.getPath('userData'))
+          this.codexAccounts = ai.accounts
+          this.quota = ai.quota
+          this.usage = ai.usage
+          for (const key of ['cli', 'codexAccounts', 'quota', 'usage'] as const) this.changed(key)
+          if (!next.aiEnabled) {
+            this.room.pause()
+            this.agent.stop()
+            if (!tabEnabled(this.tab, false)) this.navigate('today')
+          }
+        }
+        if (next.aiEnabled && (!old.aiEnabled || 'agy' in c.patch || 'codex' in c.patch)) {
+          if (this.quota.state.busy) void this.discovery()
+          else void this.quota.refresh()
+          if (!old.aiEnabled) void this.usage.refresh()
         } else if (next.aiEnabled && old.interval !== next.interval) this.quota.schedule()
         if ('everything' in c.patch || 'everythingEnabled' in c.patch) this.search.ensureReady()
-        this.changed()
         break
       }
       case 'refresh':
-        void this.codexAccounts.refresh(false)
         await this.quota.refresh()
         break
       case 'codexAccountsRefresh': await this.codexAccounts.refresh(false); break
@@ -242,13 +251,13 @@ export class Workbench {
       case 'export': {
         const state = this.room.state
         if (!['pdf', 'md', 'txt'].includes(c.format) || !state.messages.length || state.exporting) throw Error('当前无法导出')
-        const messages = [...state.messages]; state.exporting = true; this.changed()
+        const messages = [...state.messages]; state.exporting = true; this.changed('room')
         try {
           const topic = await this.room.topic(messages)
           if (this.closed) return
           const path = await exportChat(this.window(), messages, topic, c.format)
           if (path) state.file = path
-        } finally { state.exporting = false; this.changed() }
+        } finally { state.exporting = false; this.changed('room') }
         break
       }
       case 'open': {
@@ -313,6 +322,7 @@ export class Workbench {
 
   close() {
     this.closed = true
+    clearTimeout(this.delayedStart)
     this.quota.stop()
     this.codexAccounts.stop()
     this.usage.stop()

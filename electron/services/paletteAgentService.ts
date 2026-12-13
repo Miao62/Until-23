@@ -71,14 +71,15 @@ export class PaletteAgentService {
 
     const now = Date.now()
     const today = ctx.data.days[dayKey(now)]
-    const includePorts = /端口|port|\b\d{4,5}\b/i.test(prompt)
+    const includePorts = /端口|\bports?\b/i.test(prompt)
     const ports = includePorts ? (await listListeningPorts().catch(() => [])).slice(0, 18) : []
 
+    const includePortfolio = !ctx.studio.portfolio.hideMoney && /持仓|组合收益|我的基金|我的\s*ETF|portfolio|holdings/i.test(prompt)
     const stateSummary = {
       now: new Date(now).toLocaleString('zh-CN', { hour12: false }),
       deadline: ctx.data.settings.deadline,
       currentTab: ctx.studio.tab,
-      goals: ctx.config.shareAiContext ? (today?.goals ?? []).map((g, i) => ({ index: i, text: g.text, done: g.done })) : undefined,
+      goals: ctx.config.shareAiContext && /目标|待办|进度|收工|复盘|goals?|tasks?/i.test(prompt) ? (today?.goals ?? []).map((g, i) => ({ index: i, text: g.text, done: g.done })) : undefined,
       focusMinutesToday: (today?.sessions ?? []).reduce((a, b) => a + b.minutes, 0),
       markets: ctx.studio.market.quotes.map(q => ({
         id: q.id, name: q.name, price: q.price, changePct: q.changePct !== undefined ? Number(q.changePct.toFixed(2)) : undefined
@@ -105,7 +106,7 @@ export class PaletteAgentService {
         ramPct: Math.round(ctx.studio.telemetry.current.memory.percent),
         gpuUtil: ctx.studio.telemetry.current.gpu?.util
       } : null,
-      myActiveEtf: ctx.config.shareAiContext && ctx.studio.portfolio.holdings.length ? (() => {
+      myActiveEtf: ctx.config.shareAiContext && includePortfolio && ctx.studio.portfolio.holdings.length ? (() => {
         const sum = evaluatePortfolio(ctx.studio.portfolio)
         const s3m = computeFundSeries(ctx.studio.portfolio, '3M')
         return {

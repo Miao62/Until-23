@@ -219,7 +219,8 @@ export class ClipboardService {
   }
 
   setNote(text: string) {
-    this.state.note = text.slice(0, 20_000)
+    if (typeof text !== 'string' || text.length > 20_000) throw Error('暂存箱最多保存 20,000 个字符，原文已保留')
+    this.state.note = text
     this.state.noteAt = Date.now()
     this.persist()
     this.changed()

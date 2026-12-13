@@ -2,6 +2,8 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
   accountKeyFromMeta,
+  activeCodexReading,
+  emptyCodexAccountsState,
   chooseActiveAccountId,
   decodeJwtPayload,
   formatAccountReset,
@@ -9,6 +11,38 @@ import {
   parseCodexAuthMeta,
   sortCodexProfiles
 } from '../src/shared/codexAccounts'
+
+test('当前账号五小时和周额度使用同一份读数，排序变化不影响选择', () => {
+  const state = emptyCodexAccountsState()
+  const first = {id:'a', active:false, email:'a@example.com', displayName:'A', five:{disabled:false,percent:81},at:100}
+  const second = {id:'b', active:true, email:'b@example.com', displayName:'B', five:{disabled:false,percent:0}, week:{disabled:false,percent:42,reset:9000},at:200}
+  state.accounts = [first,second]
+  state.activeId = 'b'
+  const r = activeCodexReading(state)
+  assert.equal(r.five,second.five)
+  assert.equal(r.week,second.week)
+  assert.equal(r.at,200)
+  assert.ok(!('email' in r))
+  state.accounts.reverse()
+  assert.deepEqual(activeCodexReading(state),r)
+  state.activeId = 'a'
+  assert.equal(activeCodexReading(state).week,undefined)
+  assert.equal(activeCodexReading(state).at,100)
+})
+
+test('查询失败保留同账号历史时间和错误，未知账号不借用其他额度', () => {
+  const state = emptyCodexAccountsState()
+  state.accounts = [{id:'one',active:true,email:'one@example.com',displayName:'A',week:{disabled:false, percent:44},at:100,error:'offline'}]
+  state.activeId='one'
+  const r=activeCodexReading(state)
+  assert.equal(r.error,'offline')
+  assert.equal(r.week?.percent,44)
+  assert.equal(r.at,100)
+  state.activeId='missing'
+  assert.deepEqual(activeCodexReading(state,{at:20}),{})
+  state.activeId=''
+  assert.deepEqual(activeCodexReading(state,{at:30}),{at:30})
+})
 
 function makeJwt(payload: Record<string, unknown>): string {
   const header = Buffer.from(JSON.stringify({ alg: 'RS256', typ: 'JWT' })).toString('base64url')

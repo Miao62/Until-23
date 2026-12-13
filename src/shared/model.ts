@@ -38,7 +38,7 @@ export type Action =
   | { type: 'finish'; key: string }
   | { type: 'session'; key: string; start: number; end: number; minutes: number; label?: string }
 import type { Studio, Command, FilePreview, PortInfo, AgentPlanResult } from "./studio"
-export interface Snapshot { studio: Studio; data: Data; mini: boolean; platform: string; maximized?: boolean; fullscreen?: boolean }
+export interface Snapshot { revision: number; version: string; studio: Studio; data: Data; mini: boolean; platform: string; maximized?: boolean; fullscreen?: boolean }
 export interface Desktop {
   command(command: Command): Promise<void>
   read(): Promise<Snapshot>
@@ -49,7 +49,7 @@ export interface Desktop {
   fullscreen(): Promise<void>
   close(): Promise<void>
   drag(stage: 'start' | 'move' | 'end'): void
-  subscribe(listener: (snapshot: Snapshot) => void): () => void
+  subscribe(listener: (update: import('./updates').Update) => void): () => void
   onPalette(listener: () => void): () => void
   previewFile(path: string): Promise<FilePreview>
   listPorts(): Promise<PortInfo[]>

@@ -1,4 +1,5 @@
 import { defaultLocation } from './astroLocation'
+import { appendLiveSparkPoint } from './marketHours'
 import { GEMINI_LOGO_SVG, CLAUDE_LOGO_SVG, CHATGPT_LOGO_SVG } from './brands'
 import type { MacroState } from './macro'
 import type { FedMacroState } from './fed'
@@ -58,7 +59,9 @@ export interface MarketQuote {
   changePct?: number
   currency?: string
   marketState?: string
-  source?: 'yahoo' | 'sina' | 'kraken'
+  source?: 'yahoo' | 'sina' | 'kraken' | 'binance'
+  live?: boolean
+  streaming?: boolean
   points: number[]
   times: number[]
   at?: number
@@ -82,6 +85,7 @@ export interface MarketState {
   updatedAt: number
   next: number
   sourceLabel?: string
+  liveIds?: MarketAssetId[]
 }
 
 export type PortfolioMarket = 'US' | 'HK' | 'CN' | 'CRYPTO'
@@ -269,6 +273,7 @@ export type SearchSort = 'modified' | 'name' | 'size'
 export type SearchFilter = 'all' | 'folder' | 'doc' | 'code' | 'media' | 'archive'
 
 export interface SearchState {
+  resultRevision?: number
   query: string
   filter: SearchFilter
   sort: SearchSort
@@ -380,7 +385,7 @@ export function summary(rows: Reading[], now: number) {
   return { count: limits.length, low, label: low ? members[low.i].brand + ' ' + (low.k === 'five' ? '5h' : '周额度') + (low.value === 0 ? ' 已用尽' : ' 剩 ' + percent(low.value)) : '等待有效读数' }
 }
 export function marketSummary(quotes: MarketQuote[]) {
-  const valid = quotes.filter(q => typeof q.changePct === 'number')
+  const valid = quotes.filter(q => !q.error && Number.isFinite(q.changePct))
   const up = valid.filter(q => (q.changePct ?? 0) > 0).length
   const down = valid.filter(q => (q.changePct ?? 0) < 0).length
   const top = [...valid].sort((a, b) => Math.abs(b.changePct ?? 0) - Math.abs(a.changePct ?? 0))[0]
@@ -492,12 +497,7 @@ export function parseSinaLines(text: string, prevMap: Map<string, MarketQuote>):
     const change = price - prevClose
     const changePct = prevClose ? (change / prevClose) * 100 : 0
     const prev = prevMap.get(asset.id)
-    let points = prev?.points?.length ? [...prev.points] : [prevClose, open, low, high, price].filter(v => Number.isFinite(v) && v > 0)
-    let times = prev?.times?.length ? [...prev.times] : points.map((_, idx) => now - (points.length - 1 - idx) * 60_000)
-    if (prev?.points?.length) {
-      points.push(price); times.push(now)
-      if (points.length > 64) { points = points.slice(-64); times = times.slice(-64) }
-    }
+    const { points, times } = appendLiveSparkPoint(prev, price, [prevClose, open, low, high, price], now)
     out.set(asset.id, {
       id: asset.id, symbol: asset.symbol, name: asset.name, sub: asset.sub, group: asset.group,
       tag: asset.tag, decimals: asset.decimals, price, prevClose, open, high, low, change, changePct,

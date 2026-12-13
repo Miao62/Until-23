@@ -1,7 +1,7 @@
 {
   "name": "until-23-community",
   "productName": "Until 23 Community",
-  "version": "5.0.0",
+  "version": "5.1.4",
   "description": "Until 23 · 天穹工作台",
   "author": "Until 23",
   "license": "MIT",
@@ -21,6 +21,7 @@
     "native": "powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File scripts/build-native.ps1"
   },
   "devDependencies": {
+    "esbuild": "0.25.12",
     "@fontsource/barlow": "^5.2.0",
     "@fontsource/noto-sans-sc": "^5.3.1",
     "@types/node": "^22.0.0",
@@ -42,6 +43,7 @@
     "vite": "^7.0.0"
   },
   "build": {
+    "asarUnpack": ["out/main/usage-worker.cjs"],
     "appId": "studio.until23.community",
     "productName": "Until 23 Community",
     "electronDist": "node_modules/electron/dist",

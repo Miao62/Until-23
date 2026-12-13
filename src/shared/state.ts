@@ -42,7 +42,7 @@ export function applyAction(data: Data, action: Action, now: number, newId: () =
       if (!Number.isFinite(minutes) || minutes < 1 || minutes > 360) throw Error('专注时长无效。')
       const label = (action.label ?? '').trim().slice(0, 48)
       const prev = Array.isArray(day.sessions) ? day.sessions : []
-      day.sessions = [...prev.slice(-23), { id: newId(), start: action.start, end: action.end, minutes, label }]
+      day.sessions = [...prev, { id: newId(), start: action.start, end: action.end, minutes, label }]
       break
     }
     default: throw Error('未知操作。')

@@ -101,6 +101,7 @@ export const QuotaPage = memo(function QuotaPage({ studio: s, send }: { studio: 
       return
     }
     setSubModeState(next)
+    if (next === 'usage' && !s.usage.busy && Date.now() - s.usage.updatedAt > 60_000) void send({ type: 'usageRefresh' })
   }
   const setUsageSource = (next: TokenSourceFilter) => {
     if (next === usageSource) return

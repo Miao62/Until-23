@@ -1,5 +1,6 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
+import { Worker } from 'node:worker_threads'
 import { homedir } from 'node:os'
 import { basename, extname, join } from 'node:path'
 import {
@@ -113,15 +114,35 @@ export class TokenUsageService {
   private homeDir: string
   private stopped = false
   private refreshPromise: Promise<void> | null = null
+  private worker?: Worker
 
   constructor(
-    dataDir: string,
+    private dataDir: string,
     private changed: () => void,
-    homeDir = homedir()
+    homeDir = homedir(),
+    private background = false
   ) {
     this.homeDir = homeDir
     this.ledgerPath = join(dataDir, 'token-ledger.json')
-    this.loadLedger()
+    if (!background) this.loadLedger()
+  }
+
+  // Indexing can lag behind file discovery. Keep the cache intact and
+  // reconcile only Codex entries with the same exact rollout UUID.
+  private distinctEntries(): SessionLedgerEntry[] {
+    const sessions = new Map<string, SessionLedgerEntry>()
+    for (const entry of Object.values(this.entries)) {
+      const fileOnly = entry.source === 'codex' && entry.id.startsWith('file-')
+      const uuid = fileOnly ? UUID_SUFFIX_RE.exec(entry.id + '.jsonl')?.[1] : undefined
+      const key = entry.source === 'codex' ? 'codex:' + (uuid ?? entry.id).toLowerCase() : entry.key
+      const prev = sessions.get(key)
+      if (!prev || entry.totalTokens > prev.totalTokens ||
+          (entry.totalTokens === prev.totalTokens &&
+            (entry.hasBreakdown !== prev.hasBreakdown ? entry.hasBreakdown : !fileOnly))) {
+        sessions.set(key, entry)
+      }
+    }
+    return [...sessions.values()]
   }
 
   private loadLedger() {
@@ -131,7 +152,7 @@ export class TokenUsageService {
       if (raw?.version === 1 && raw.entries && typeof raw.entries === 'object') {
         this.entries = raw.entries
         this.stamps = raw.stamps && typeof raw.stamps === 'object' ? raw.stamps : {}
-        this.state = aggregateLedger(Object.values(this.entries), raw.updatedAt || Date.now())
+        this.state = aggregateLedger(this.distinctEntries(), raw.updatedAt || Date.now())
       }
     } catch {
       // ignore corrupted cache, will rebuild cleanly
@@ -169,10 +190,36 @@ export class TokenUsageService {
   async refresh(): Promise<void> {
     if (this.stopped) return
     if (this.refreshPromise) return this.refreshPromise
-    this.refreshPromise = this.runRefresh().finally(() => {
+    this.refreshPromise = (this.background ? this.runWorker() : this.runRefresh()).finally(() => {
       this.refreshPromise = null
     })
     return this.refreshPromise
+  }
+
+  private async runWorker() {
+    this.state = { ...this.state, busy: true, error: '' }
+    this.changed()
+    try {
+      const output = await new Promise<TokenUsageState>((resolve, reject) => {
+        const script = join(__dirname, 'usage-worker.cjs').replace(/app\.asar([\\/])/, 'app.asar.unpacked$1')
+        const worker = this.worker = new Worker(script, { workerData: { dataDir: this.dataDir, home: this.homeDir } })
+        worker.once('error', reject)
+        worker.once('exit', () => reject(Error('用量统计中断，请重试')))
+        worker.on('message', (msg: { cached: boolean; state: TokenUsageState }) => {
+          if (!msg.cached) resolve(msg.state)
+          else if (!this.stopped && msg.state.updatedAt > this.state.updatedAt) {
+            this.state = { ...msg.state, busy: true }
+            this.changed()
+          }
+        })
+      })
+      if (!this.stopped) this.state = output
+    } catch (error) {
+      if (!this.stopped) this.state = { ...this.state, busy: false, error: String(error) }
+    } finally {
+      this.worker = undefined
+      if (!this.stopped) this.changed()
+    }
   }
 
   private async runRefresh(): Promise<void> {
@@ -197,7 +244,7 @@ export class TokenUsageService {
 
       const now = Date.now()
       this.saveLedger(now)
-      this.state = aggregateLedger(Object.values(this.entries), now)
+      this.state = aggregateLedger(this.distinctEntries(), now)
     } catch (e) {
       this.state = {
         ...this.state,
@@ -623,5 +670,6 @@ export class TokenUsageService {
 
   stop() {
     this.stopped = true
+    void this.worker?.terminate()
   }
 }

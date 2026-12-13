@@ -1,12 +1,13 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import { AnimatePresence, MotionConfig, motion } from 'framer-motion'
 import {
-  Orbit, PanelLeftOpen, PanelLeftClose, Gauge, MessagesSquare, BookOpen, Clock3,
+  Orbit, PanelLeftOpen, PanelLeftClose, Gauge, MessagesSquare, Clock3,
   ChevronRight, GitBranch, ArrowUpRight, Check, CircleDot, Grid2X2,
   Minimize2, Minus, Pin, Settings2, Sunrise, X, TrendingUp, Cpu, Search,
-  ClipboardList, Command as CmdIcon, Square, Copy, Maximize, Shrink, MoreHorizontal
+  ClipboardList, Command as CmdIcon, Square, Copy, Maximize, Shrink, MoreHorizontal, Play, Pause, RotateCcw, Sunset
 } from 'lucide-react'
 import { SkyView } from './components/SkyView'
+import { observeState } from './shared/updates'
 import { moonLight } from './shared/astronomy'
 import type { LucideIcon } from 'lucide-react'
 import { tabs, tabEnabled, tabShortcut, summary, marketSummary, usable, type AgentAction, type Tab, type Command, type Studio } from './shared/studio'
@@ -22,7 +23,7 @@ import { Mini } from './components/Mini'
 import { QuotaPage, RoomPage, useSecondClock } from './components/StudioPages'
 import { MarketPage, SystemPage, SearchPage } from './components/ExtendedPages'
 import { StudioSettings } from './components/StudioSettings'
-import { ClipPage, CommandPalette, FocusSoundDock, SunsetWrapup, soundscape, type FocusTimerState } from './components/PowerPages'
+import { ClipPage, CommandPalette, FocusSoundDock, SunsetWrapup, soundscape, fmtTimer, type FocusTimerState } from './components/PowerPages'
 
 const navIcons: Record<Tab, LucideIcon> = {
   today: Clock3,
@@ -334,11 +335,9 @@ export default function App() {
   }, [])
 
   useEffect(() => {
-    let alive = true, received = false
-    const off = window.until.subscribe(value => { received = true; setSnap(value) })
+    const off = observeState(window.until, setSnap, e => setProblem(String(e)))
     const offPalette = window.until.onPalette(() => { setWrapupOpen(false); setPaletteOpen(true) })
-    window.until.read().then(value => { if (alive && !received) setSnap(value) }).catch(e => setProblem(String(e)))
-    return () => { alive = false; off(); offPalette() }
+    return () => { off(); offPalette() }
   }, [])
 
   useEffect(() => {
@@ -390,47 +389,60 @@ export default function App() {
     catch (e) { setMessage((e as Error).message.replace(/^.*?Error: /, '')); return false }
   }, [])
 
-  // Focus countdown ticker — lives at top-level so it keeps running across all tabs and Mini mode
+  // The timer only drives display refresh. Elapsed time comes from the deadline.
   useEffect(() => {
-    if (!focusTimer.running) return
+    if (!focusTimer.running || !focusTimer.endAt) return
+    const { endAt, totalSec, startedAt, label } = focusTimer
     const id = setInterval(() => {
-      setFocusTimer(prev => {
-        if (!prev.running) return prev
-        if (prev.remainingSec <= 1) {
-          const end = Date.now()
-          const mins = Math.max(1, Math.round(prev.totalSec / 60))
-          void act({ type: 'session', key: dayKey(end), start: prev.startedAt || end - prev.totalSec * 1000, end, minutes: mins, label: prev.label })
-          setMessage(`心流专注 ${mins} 分钟完成，已记入今日时间带`)
-          return { ...prev, running: false, remainingSec: prev.totalSec }
-        }
-        return { ...prev, remainingSec: prev.remainingSec - 1 }
+      const now = Date.now()
+      const remainingSec = Math.min(totalSec, Math.ceil((endAt - now) / 1000))
+      if (remainingSec > 0) {
+        setFocusTimer(prev => prev.endAt !== endAt || prev.remainingSec === remainingSec ? prev : { ...prev, remainingSec })
+        return
+      }
+      clearInterval(id)
+      setFocusTimer(prev => prev.endAt !== endAt ? prev : {
+        ...prev, running: false, remainingSec: totalSec, endAt: undefined, pausedMs: undefined
       })
+      const mins = Math.max(1, Math.round(totalSec / 60))
+      void act({ type: 'session', key: dayKey(now), start: startedAt, end: endAt, minutes: mins, label })
+        .then(ok => { if (ok) setMessage('心流专注 ' + mins + ' 分钟完成，已记入今日时间带') })
     }, 1000)
     return () => clearInterval(id)
-  }, [focusTimer.running, act])
+  }, [focusTimer.running, focusTimer.endAt, focusTimer.totalSec, focusTimer.startedAt, focusTimer.label, act])
 
   const startFocus = useCallback((minutes: number, label?: string) => {
     const sec = Math.max(60, Math.round(minutes) * 60)
+    const now = Date.now()
     setFocusTimer(prev => ({
       running: true,
       totalSec: sec,
       remainingSec: sec,
-      startedAt: Date.now(),
+      startedAt: now, endAt: now + sec * 1000,
       label: label !== undefined ? label : prev.label
     }))
     setMessage(`已开启 ${minutes} 分钟心流专注`)
   }, [])
 
-  const toggleFocus = useCallback(() => {
-    setFocusTimer(prev => ({
-      ...prev,
-      running: !prev.running,
-      startedAt: !prev.running && prev.remainingSec === prev.totalSec ? Date.now() : prev.startedAt
-    }))
+  const changeFocus = useCallback((pauseOnly: boolean) => {
+    const now = Date.now()
+    setFocusTimer(prev => {
+      if (prev.running) {
+        if (!prev.endAt || prev.endAt <= now) return prev
+        const pausedMs = Math.min(prev.totalSec * 1000, prev.endAt - now)
+        return { ...prev, running: false, endAt: undefined, pausedMs, remainingSec: Math.ceil(pausedMs / 1000) }
+      }
+      if (pauseOnly) return prev
+      return {
+        ...prev, running: true, startedAt: prev.pausedMs === undefined ? now : prev.startedAt,
+        endAt: now + (prev.pausedMs ?? prev.totalSec * 1000), pausedMs: undefined
+      }
+    })
   }, [])
+  const toggleFocus = useCallback(() => changeFocus(false), [changeFocus])
 
   const resetFocus = useCallback(() => {
-    setFocusTimer(prev => ({ ...prev, running: false, remainingSec: prev.totalSec }))
+    setFocusTimer(prev => ({ ...prev, running: false, remainingSec: prev.totalSec, endAt: undefined, pausedMs: undefined }))
   }, [])
 
   const setFocusLabel = useCallback((label: string) => {
@@ -496,7 +508,7 @@ export default function App() {
           done.push(`开启 ${a.minutes}m 心流专注`)
           break
         case 'stopFocus':
-          resetFocus()
+          changeFocus(true)
           done.push('已暂停心流专注')
           break
         case 'sound':
@@ -538,7 +550,7 @@ export default function App() {
       }
     }
     return done
-  }, [act, applySoundPreset, command, copy, go, resetFocus, snap?.data.days, startFocus])
+  }, [act, applySoundPreset, command, copy, go, changeFocus, snap?.data.days, startFocus])
 
   const collapseToFocus = useCallback(() => {
     setPrefs(false)
@@ -563,6 +575,8 @@ export default function App() {
   const switchMini = (value: boolean) => { setPrefs(false); void window.until.mini(value).catch(e => setMessage(String(e))) }
 
   const studio = snap.studio, wide = studio.mode === 'studio', tab = studio.tab
+  const inSession = focusTimer.running || focusTimer.pausedMs !== undefined
+  const focusAction = focusTimer.running ? '暂停专注' : inSession ? '继续专注' : '开始专注'
   const total = summary(studio.quota.rows, coarseNow)
   const quotaRings = (['Gemini', 'Claude', 'ChatGPT'] as const).map((brand, i) => {
     const r = studio.quota.rows[i]
@@ -618,6 +632,7 @@ export default function App() {
       {mini ? <MiniShell settings={settings} days={days} restore={() => switchMini(false)} alert={miniAlert} focus={focusTimer} soundPlaying={soundPlaying} /> : <>
         <header className="toolbar" onDoubleClick={e => { if (!(e.target as HTMLElement).closest('button,nav,.more-menu')) void window.until.maximize() }}>
           <Brand />
+          {wide && <span className="version-chip" title="Until 23 · 当前版本">v{snap.version}</span>}
           {wide && (
             <span className="crumb">
               <button
@@ -633,7 +648,19 @@ export default function App() {
             </span>
           )}
           <nav aria-label="窗口控制">
-            <Tool icon={CmdIcon} name="指令浮岛 (Alt+Space / Ctrl+K)" selected={paletteOpen} click={() => setPaletteOpen(v => !v)} />
+            {wide && <div className="quick-session">
+              <div className={'focus-pill' + (inSession ? ' active' : '')}>
+                <button onClick={toggleFocus} aria-label={focusAction} title={focusAction + (focusTimer.label ? ' · ' + focusTimer.label : '')}>
+                  {focusTimer.running ? <Pause size={12} fill="currentColor" /> : <Play size={12} fill="currentColor" />}
+                  {inSession ? (focusTimer.running ? '' : '继续 ') + fmtTimer(focusTimer.remainingSec) : '专注 ' + Math.round(focusTimer.totalSec / 60) + ' 分钟'}
+                </button>
+                {inSession && <button title="重置专注" aria-label="重置专注" onClick={resetFocus}><RotateCcw size={12}/></button>}
+                {inSession && <i style={{ width: (1 - focusTimer.remainingSec / focusTimer.totalSec) * 100 + '%' }} />}
+              </div>
+              <button className="quick-review" title="日落复盘 · 预览并导出今日记录" onClick={() => setWrapupOpen(true)}><Sunset size={15} />复盘</button>
+              <i className="tool-divider" />
+            </div>}
+            <Tool icon={CmdIcon} name={'指令浮岛 (Alt+Space / Ctrl+K)'} selected={paletteOpen} click={() => setPaletteOpen(v => !v)} />
             <Tool icon={wide ? PanelLeftClose : PanelLeftOpen} name={wide ? '收起为专注态' : '展开工作台'} click={() => { if (wide) collapseToFocus(); else go('today', true) }} />
             {!wide && (
               <div className="more-wrap" ref={moreRef}>
@@ -767,17 +794,15 @@ export default function App() {
           send={command}
           copy={copy}
         />
-        <SunsetWrapup
-          open={wrapupOpen}
+        {wrapupOpen && <SunsetWrapup
           settings={settings}
           day={days[key]}
           quotes={studio.market.quotes}
           portfolio={studio.portfolio}
           note={studio.clip.note}
-          redUp={studio.config.redUp}
           onClose={() => setWrapupOpen(false)}
           copy={copy}
-        />
+        />}
       </>}
       <AnimatePresence>
         {message && !mini && <motion.div role="status" className="toast" initial={{ opacity: 0, y: 8, scale: 0.96 }} animate={{ opacity: 1, y: 0, scale: 1 }} exit={{ opacity: 0, y: 4, scale: 0.96 }} transition={{ duration: 0.16, ease: EASE_SILK }}>{message}</motion.div>}

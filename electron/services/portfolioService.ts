@@ -185,23 +185,27 @@ export class PortfolioService {
     } catch { /* ignore corrupt file */ }
   }
 
-  private save() {
-    try {
-      const tmp = this.file + '.tmp'
-      const payload = {
-        holdings: this.state.holdings,
-        quotes: this.state.quotes,
-        benchmark: this.state.benchmark,
-        fundName: this.state.fundName,
-        cashUsd: this.state.cashUsd,
-        baseCurrency: this.state.baseCurrency,
-        hideMoney: this.state.hideMoney,
-        fx: this.state.fx,
-        updatedAt: this.state.updatedAt
-      }
-      writeFileSync(tmp, JSON.stringify(payload), { flush: true })
-      renameSync(tmp, this.file)
-    } catch { /* ignore */ }
+  private save(state: PortfolioState) {
+    const tmp = this.file + '.tmp'
+    const { holdings, quotes, benchmark, fundName, cashUsd, baseCurrency, hideMoney, fx, updatedAt } = state
+    const payload = { holdings, quotes, benchmark, fundName, cashUsd, baseCurrency, hideMoney, fx, updatedAt }
+    writeFileSync(tmp, JSON.stringify(payload), { flush: true })
+    renameSync(tmp, this.file)
+  }
+
+  private commit(next: PortfolioState) {
+    try { this.save(next) }
+    catch { throw Error('持仓保存失败，未应用本次改动。请检查可用磁盘空间和目录权限。') }
+    this.state = next
+    this.changed()
+  }
+
+  private commitHoldings(holdings: Holding[], lastImportNote = '') {
+    if (holdings.length > 80) throw Error('持仓上限为 80 只，本次未写入，原持仓已保留')
+    const symbols = new Set(holdings.map(h => h.symbol))
+    const quotes = Object.fromEntries(Object.entries(this.state.quotes).filter(([key]) => symbols.has(key)))
+    const updatedAt = holdings.length && holdings.every(h => quotes[h.symbol]?.at) ? this.state.updatedAt : 0
+    this.commit({ ...this.state, holdings, quotes, updatedAt, lastImportNote })
   }
 
   setActive(active: boolean) {
@@ -227,11 +231,13 @@ export class PortfolioService {
     if (!Number.isFinite(shares) || shares <= 0) throw Error('持股数量需大于 0')
     if (!Number.isFinite(cost) || cost <= 0) throw Error('成本均价需大于 0')
 
-    const existing = input.id
-      ? this.state.holdings.find(h => h.id === input.id)
-      : this.state.holdings.find(h => h.symbol === norm.symbol)
+    const next = this.state.holdings.map(h => ({ ...h }))
+    const existing = input.id ? next.find(h => h.id === input.id) : next.find(h => h.symbol === norm.symbol)
+    if (input.id && !existing) throw Error('原持仓已不存在，请重新选择')
+    if (next.some(h => h !== existing && h.symbol === norm.symbol)) throw Error('该代码已存在，请编辑已有持仓')
 
     if (existing) {
+      if (existing.symbol !== norm.symbol) existing.name = norm.symbol
       existing.symbol = norm.symbol
       existing.market = norm.market
       existing.currency = norm.currency
@@ -240,7 +246,6 @@ export class PortfolioService {
       if (input.name !== undefined && input.name.trim()) existing.name = input.name.trim().slice(0, 40)
       if (input.note !== undefined) existing.note = input.note.trim().slice(0, 80)
       existing.at = Date.now()
-      this.state.holdings = [...this.state.holdings]
     } else {
       const h: Holding = {
         id: randomUUID(),
@@ -253,40 +258,34 @@ export class PortfolioService {
         note: (input.note ?? '').trim().slice(0, 80) || undefined,
         at: Date.now()
       }
-      this.state.holdings = [h, ...this.state.holdings].slice(0, 80)
+      next.unshift(h)
     }
 
-    this.save()
-    this.changed()
+    this.commitHoldings(next)
     void this.refresh()
   }
 
   remove(id: string) {
-    this.state.holdings = this.state.holdings.filter(h => h.id !== id)
-    this.save()
-    this.changed()
+    this.commitHoldings(this.state.holdings.filter(h => h.id !== id))
   }
 
   clear() {
-    this.state.holdings = []
-    this.state.lastImportNote = ''
-    this.save()
-    this.changed()
+    this.commitHoldings([])
   }
 
   patchPrefs(patch: { baseCurrency?: PortfolioCurrency; hideMoney?: boolean; cashUsd?: number; fundName?: string }) {
+    const next = { ...this.state }
     if (patch.baseCurrency && ['USD', 'CNY', 'HKD'].includes(patch.baseCurrency)) {
-      this.state.baseCurrency = patch.baseCurrency
+      next.baseCurrency = patch.baseCurrency
     }
-    if (typeof patch.hideMoney === 'boolean') this.state.hideMoney = patch.hideMoney
+    if (typeof patch.hideMoney === 'boolean') next.hideMoney = patch.hideMoney
     if (typeof patch.cashUsd === 'number' && Number.isFinite(patch.cashUsd) && patch.cashUsd >= 0) {
-      this.state.cashUsd = patch.cashUsd
+      next.cashUsd = patch.cashUsd
     }
     if (typeof patch.fundName === 'string' && patch.fundName.trim()) {
-      this.state.fundName = patch.fundName.trim().slice(0, 40)
+      next.fundName = patch.fundName.trim().slice(0, 40)
     }
-    this.save()
-    this.changed()
+    this.commit(next)
   }
 
   importFromText(rawText: string, replace = true): { imported: number; skippedOptions: number } {
@@ -297,7 +296,7 @@ export class PortfolioService {
         : '未识别到有效股票持仓，请确认 CSV 包含 代码 / 数量 / 成本价 列')
     }
 
-    const nextList: Holding[] = replace ? [] : [...this.state.holdings]
+    const nextList: Holding[] = replace ? [] : this.state.holdings.map(h => ({ ...h }))
     const now = Date.now()
     for (const item of parsed.items) {
       const norm = normalizeTicker(item.symbol)
@@ -321,12 +320,10 @@ export class PortfolioService {
       }
     }
 
-    this.state.holdings = nextList.slice(0, 80)
-    this.state.lastImportNote = parsed.skippedOptions > 0
+    const note = parsed.skippedOptions > 0
       ? `已导入 ${parsed.items.length} 只正股（已自动跳过 ${parsed.skippedOptions} 条期权）`
       : `已导入 ${parsed.items.length} 只正股`
-    this.save()
-    this.changed()
+    this.commitHoldings(nextList, note)
     void this.refresh()
     return { imported: parsed.items.length, skippedOptions: parsed.skippedOptions }
   }
@@ -355,8 +352,10 @@ export class PortfolioService {
     this.state.busy = true
     this.changed()
 
+    const requested = this.state.holdings
     try {
-      const uniqueHoldings = [...this.state.holdings]
+      const uniqueHoldings = requested.map(h => ({ ...h }))
+      const received = new Set<string>()
       const now = Date.now()
       const nextQuotes: Record<string, HoldingQuote> = { ...this.state.quotes }
       const missed: Holding[] = []
@@ -377,8 +376,10 @@ export class PortfolioService {
         fetchYahooDaily('HKDCNY=X').catch(() => null)
       ])
 
+      if (this.closed || requested !== this.state.holdings) return
       for (const r of assetResults) {
-        if (r.ok && r.data.price !== undefined) {
+        if (r.ok && r.data.price !== undefined && Number.isFinite(r.data.price) && r.data.price > 0) {
+          received.add(r.holding.symbol)
           const pc = r.data.prevClose ?? r.data.price
           nextQuotes[r.holding.symbol] = {
             symbol: r.holding.symbol,
@@ -408,10 +409,12 @@ export class PortfolioService {
           const sinaMap = await fetchSinaQuotes(missed, nextQuotes)
           for (const [sym, q] of Object.entries(sinaMap)) {
             nextQuotes[sym] = q
+            received.add(sym)
           }
         } catch { /* keep cached quote */ }
       }
 
+      if (this.closed || requested !== this.state.holdings) return
       await Promise.all(uniqueHoldings.map(async h => {
         const quote = nextQuotes[h.symbol]
         if (!quote) return
@@ -431,7 +434,13 @@ export class PortfolioService {
         nextQuotes[h.symbol] = { ...quote, daily: fresh ? recentDailyBars([...previous, ...bars]) : previous }
       }))
 
-      if (!this.closed) {
+      if (!this.closed && requested === this.state.holdings) {
+        for (const h of uniqueHoldings) {
+          const q = nextQuotes[h.symbol]
+          if (q && !received.has(h.symbol)) nextQuotes[h.symbol] = { ...q, error: '上次报价' }
+          const current = requested.find(item => item.id === h.id)
+          if (current && current.name === current.symbol) current.name = h.name
+        }
         this.state.quotes = nextQuotes
         if (benchRes?.closes?.length) {
           this.state.benchmark = { symbol: '^GSPC', name: '标普 500', closes: benchRes.closes, times: benchRes.times }
@@ -443,13 +452,15 @@ export class PortfolioService {
           this.state.fx.hkdCny = Number(fxHkdCny.price.toFixed(4))
         }
         this.state.fx.usdHkd = Number((this.state.fx.usdCny / this.state.fx.hkdCny).toFixed(4))
-        this.state.updatedAt = now
-        this.save()
+        if (received.size === uniqueHoldings.length) this.state.updatedAt = now
+        // A failed quote-cache write must not discard the last committed holdings.
+        try { this.save(this.state) } catch { /* retry on the next refresh */ }
       }
     } finally {
       this.state.busy = false
       if (!this.closed) {
-        this.schedule()
+        if (requested !== this.state.holdings && this.state.holdings.length) void this.refresh()
+        else this.schedule()
         this.changed()
       }
     }

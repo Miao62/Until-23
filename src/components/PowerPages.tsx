@@ -1,17 +1,17 @@
 import { memo, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import { AnimatePresence, motion } from 'framer-motion'
 import {
-  BookOpen, Calculator, Check, Clipboard, Clock3, Code2, Command as CmdIcon, Copy,
+  Calculator, Check, Clipboard, Clock3, Code2, Command as CmdIcon, Copy,
   Cpu, ExternalLink, FileText, Flame, Folder, Gauge, Headphones, Image as ImageIcon,
   Link2, MessagesSquare, Minimize2, Pause, PenLine, Pin, Play, Plus, RotateCcw,
   Search, Sparkles, Sunset, Trash2, TrendingUp, Volume2, VolumeX, X, Zap
 } from 'lucide-react'
 import { evaluateQuickCalc } from '../shared/calc'
-import { evaluatePortfolio } from '../shared/portfolio'
+import { captureReview, defaultSections, sections, type Section } from '../shared/review'
 import { BRAINWAVES, SOUND_PRESETS, SOUNDS, soundscape, type BrainwaveId, type BrainwaveMeta, type SoundId, type SoundPreset } from '../shared/soundscape'
 import { tabs, tabShortcut, type AgentAction, type ClipItem, type ClipKind, type Command, type MarketQuote, type PortfolioState, type SearchItem, type Studio, type Tab } from '../shared/studio'
 import type { Action, Day, Settings } from '../shared/model'
-import { atTime, clock, dayKey, timing } from '../shared/time'
+import { atTime, dayKey } from '../shared/time'
 
 export type Dispatch = (command: Command) => Promise<boolean>
 
@@ -22,6 +22,8 @@ export interface FocusTimerState {
   totalSec: number
   remainingSec: number
   startedAt: number
+  endAt?: number
+  pausedMs?: number
   label: string
 }
 
@@ -399,6 +401,10 @@ export const ClipPage = memo(function ClipPage({
   }, [s.clip.items, filter, query])
 
   const onNoteChange = (val: string) => {
+    if (val.length > 20_000) {
+      notify('暂存箱上限为 20,000 个字符，本次输入未写入，请分段保存')
+      return
+    }
     setNote(val)
     clearTimeout(noteTimerRef.current)
     noteTimerRef.current = setTimeout(() => {
@@ -492,7 +498,7 @@ export const ClipPage = memo(function ClipPage({
         <header>
           <div>
             <strong>灵感暂存箱</strong>
-            <small>{note.length} 字 · 自动本地保存</small>
+            <small>{note.length} / 20,000 · 自动本地保存</small>
           </div>
           <div className="clip-note-ops">
             <button className="icon-btn" title="复制全文" onClick={() => void copyFullNote()}><Copy size={13} /></button>
@@ -946,154 +952,56 @@ export const CommandPalette = memo(function CommandPalette({
 /* ================= 4. 23:00 Sunset Daily Wrap-up Card ================= */
 
 export const SunsetWrapup = memo(function SunsetWrapup({
-  open,
-  settings,
-  day,
-  quotes,
-  portfolio,
-  note,
-  redUp,
-  onClose,
-  copy,
+  settings, day, quotes, portfolio, note, onClose, copy
 }: {
-  open: boolean
   settings: Settings
   day?: Day
   quotes: MarketQuote[]
   portfolio?: PortfolioState
   note: string
-  redUp: boolean
   onClose: () => void
   copy: (text: string) => void
 }) {
-  const now = Date.now()
-  const key = dayKey(now)
-  const t = timing(now, settings, day)
-  const goals = day?.goals ?? []
-  const doneCount = goals.filter(g => g.done).length
-  const sessions = day?.sessions ?? []
-  const focusMin = sessions.reduce((acc, s) => acc + s.minutes, 0)
-  const awakeMin = day ? Math.max(1, Math.round((now - day.wake) / 60_000)) : 0
-  const awakeText = `${Math.floor(awakeMin / 60)} 小时 ${awakeMin % 60} 分`
-  const keyQuotes = quotes.filter(q => ['spx', 'gold', 'btc', 'sse'].includes(q.id) && q.price !== undefined)
-  const etfSum = useMemo(() => portfolio?.holdings?.length ? evaluatePortfolio(portfolio) : null, [portfolio])
+  const [r] = useState(() => captureReview(Date.now(), settings, day, quotes, portfolio, note))
+  const [selected, setSelected] = useState(defaultSections)
+  const [tomorrow, setTomorrow] = useState('')
+  const markdown = r.render(selected, tomorrow)
+  const toggle = (id: Section) => setSelected(prev => prev.includes(id) ? prev.filter(k => k !== id) : [...prev, id])
 
-  const buildMarkdown = () => {
-    const lines = [
-      `# Until 23 · 日落复盘（${key}）`,
-      '',
-      `- 首次唤醒：${day ? clock(day.wake) : '—'}（已清醒 ${awakeText}）`,
-      `- 收工状态：${day?.finish ? clock(day.finish.at) + ' 已收工' : (t.over ? '已超 ' + t.display : '距 ' + settings.deadline + ' 还剩 ' + t.display)}`,
-      `- 心流专注：${sessions.length} 段，共 ${focusMin} 分钟`,
-      `- 今日目标：${doneCount} / ${goals.length} 完成`,
-      ...goals.map(g => `  - [${g.done ? 'x' : ' '}] ${g.text}`)
-    ]
-    if (etfSum) {
-      lines.push('', `## ${portfolio!.fundName}`, `- 今日涨跌：${etfSum.dayPnlPct > 0 ? '+' : ''}${etfSum.dayPnlPct.toFixed(2)}% · 累计浮盈：${etfSum.totalPnlPct > 0 ? '+' : ''}${etfSum.totalPnlPct.toFixed(2)}%（共 ${etfSum.rows.length} 只正股）`)
-    }
-    if (keyQuotes.length) {
-      lines.push('', '## 市场快照')
-      for (const q of keyQuotes) {
-        const pct = q.changePct !== undefined ? `${q.changePct > 0 ? '+' : ''}${q.changePct.toFixed(2)}%` : ''
-        lines.push(`- ${q.name}：${q.price!.toLocaleString('en-US', { minimumFractionDigits: q.decimals, maximumFractionDigits: q.decimals })} (${pct})`)
-      }
-    }
-    if (note.trim()) {
-      lines.push('', '## 灵感摘录', note.trim())
-    }
-    return lines.join('\n')
-  }
-
-  return <AnimatePresence>
-    {open && (
-      <motion.div
-        className="palette-backdrop"
-        initial={{ opacity: 0 }}
-        animate={{ opacity: 1 }}
-        exit={{ opacity: 0 }}
-        transition={{ duration: 0.16 }}
-        onClick={onClose}
-      >
-        <motion.div
-          className="wrapup-card"
-          initial={{ opacity: 0, y: 16, scale: 0.96 }}
-          animate={{ opacity: 1, y: 0, scale: 1 }}
-          exit={{ opacity: 0, y: 10, scale: 0.96 }}
-          transition={{ duration: 0.22, ease: EASE }}
-          onClick={e => e.stopPropagation()}
-        >
-          <div className="wrapup-hero">
-            <div>
-              <p className="eyebrow">DAILY SUNSET WRAP-UP</p>
-              <h2>{key} · 日落复盘</h2>
-            </div>
-            <button className="icon-btn" aria-label="关闭" onClick={onClose}><X size={15} /></button>
-          </div>
-
-          <div className="wrapup-metrics">
-            <div><small>首次唤醒</small><b>{day ? clock(day.wake) : '—'}</b><span>清醒 {awakeText}</span></div>
-            <div><small>今日目标</small><b>{doneCount}/{goals.length}</b><span>{goals.length ? Math.round((doneCount / goals.length) * 100) + '% 达成' : '轻装上阵'}</span></div>
-            <div><small>心流专注</small><b>{focusMin}m</b><span>{sessions.length} 段专注记录</span></div>
-          </div>
-
-          {goals.length > 0 && (
-            <div className="wrapup-section">
-              <h3>今日清单</h3>
-              <ul className="wrapup-goals">
-                {goals.map(g => (
-                  <li key={g.id} className={g.done ? 'done' : ''}>
-                    <i className={g.done ? 'ok' : ''}>{g.done && <Check size={10} />}</i>
-                    <span>{g.text}</span>
-                  </li>
-                ))}
-              </ul>
-            </div>
-          )}
-
-          {etfSum && (
-            <div className="wrapup-section">
-              <h3>{portfolio!.fundName}</h3>
-              <div className="wrapup-etf-strip">
-                <span>今日 <b className={(etfSum.dayPnlPct >= 0 ? (redUp ? 'tone-red' : 'tone-green') : (redUp ? 'tone-green' : 'tone-red'))}>{etfSum.dayPnlPct > 0 ? '+' : ''}{etfSum.dayPnlPct.toFixed(2)}%</b></span>
-                <span>累计 <b className={(etfSum.totalPnlPct >= 0 ? (redUp ? 'tone-red' : 'tone-green') : (redUp ? 'tone-green' : 'tone-red'))}>{etfSum.totalPnlPct > 0 ? '+' : ''}{etfSum.totalPnlPct.toFixed(2)}%</b></span>
-                <span>{etfSum.rows.length} 只正股 · 前3占 {etfSum.top3Weight.toFixed(0)}%</span>
-              </div>
-            </div>
-          )}
-
-          {keyQuotes.length > 0 && (
-            <div className="wrapup-section">
-              <h3>市场收盘快照</h3>
-              <div className="wrapup-markets">
-                {keyQuotes.map(q => {
-                  const up = (q.changePct ?? 0) >= 0
-                  const tone = up ? (redUp ? 'tone-red' : 'tone-green') : (redUp ? 'tone-green' : 'tone-red')
-                  return <div key={q.id}>
-                    <span>{q.name}</span>
-                    <b>{q.price!.toLocaleString('en-US', { minimumFractionDigits: q.decimals, maximumFractionDigits: q.decimals })}</b>
-                    <em className={tone}>{q.changePct !== undefined ? `${q.changePct > 0 ? '+' : ''}${q.changePct.toFixed(2)}%` : '—'}</em>
-                  </div>
-                })}
-              </div>
-            </div>
-          )}
-
-          {note.trim() && (
-            <div className="wrapup-section">
-              <h3>灵感暂存箱摘录</h3>
-              <p className="wrapup-note">{note.trim().slice(0, 260)}{note.trim().length > 260 ? '…' : ''}</p>
-            </div>
-          )}
-
-          <div className="wrapup-actions">
-            <button className="primary" onClick={() => { copy(buildMarkdown()); onClose() }}>
-              <Copy size={13} />复制 Markdown 日报
-            </button>
-          </div>
-        </motion.div>
-      </motion.div>
-    )}
-  </AnimatePresence>
+  return <motion.div className="palette-backdrop review-backdrop" initial={{ opacity: 0 }} animate={{ opacity: 1 }}
+    transition={{ duration: 0.16 }} onClick={onClose}>
+    <motion.div className="wrapup-card daily-review" role="dialog" aria-modal="true" aria-labelledby="review-title"
+      initial={{ opacity: 0, y: 12, scale: 0.98 }} animate={{ opacity: 1, y: 0, scale: 1 }}
+      transition={{ duration: 0.2, ease: EASE }} onClick={e => e.stopPropagation()}>
+      <div className="wrapup-hero">
+        <h2 id="review-title"><Sunset size={20} />日落复盘 <small>{r.key}</small></h2>
+        <button className="icon-btn" aria-label="关闭复盘" onClick={onClose}><X size={15} /></button>
+      </div>
+      <div className="wrapup-metrics">
+        <div><small>首次唤醒</small><b>{r.wake}</b><span>清醒 {r.awakeText}</span></div>
+        <div><small>今日目标</small><b>{r.doneCount} / {r.goalCount}</b><span>{r.goalCount ? Math.round(r.doneCount / r.goalCount * 100) + '% 达成' : '轻装上阵'}</span></div>
+        <div><small>心流专注</small><b>{r.focusMin} 分钟</b><span>{r.sessionCount} 段专注记录</span></div>
+      </div>
+      <div className="review-fields" role="group" aria-label="选择导出内容">
+        {(Object.keys(sections) as Section[]).map(id => <button key={id} aria-pressed={selected.includes(id)}
+          disabled={!r.available[id]} title={r.available[id] ? '切换导出内容' : '暂无可用数据'} onClick={() => toggle(id)}>
+          <i>{selected.includes(id) && <Check size={10}/>}</i>{sections[id]}
+        </button>)}
+      </div>
+      <label className="review-next"><Sunset size={14} />明日第一件事
+        <input autoFocus value={tomorrow} maxLength={180} placeholder="选填，写下明天从哪里开始" onChange={e => setTomorrow(e.target.value)} />
+      </label>
+      <section className="review-output">
+        <div><span>Markdown 正文预览</span><span>{markdown.length} 字符</span></div>
+        <pre tabIndex={0}>{markdown}</pre>
+      </section>
+      <div className="wrapup-actions">
+        <button className="primary" onClick={() => copy(markdown)}>
+          <Copy size={13} />复制 Markdown
+        </button>
+      </div>
+    </motion.div>
+  </motion.div>
 })
 
 export { soundscape }

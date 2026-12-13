@@ -10,6 +10,7 @@ import { applyAction } from '../src/shared/state'
 import { dayKey, pendingReminder, timing } from '../src/shared/time'
 import { LocalStore } from './storage'
 import { loginEnabled, setLogin } from './login'
+import { selectUpdate, type Change } from '../src/shared/updates'
 
 const WINDOWS_APP_ID = app.isPackaged ? 'studio.until23.community' : 'studio.until23.community.dev'
 if (process.platform === 'win32') app.setAppUserModelId(WINDOWS_APP_ID)
@@ -23,7 +24,10 @@ let morphing = false
 let lastTooltip = ''
 let dragOrigin: { cursor: Electron.Point; bounds: Electron.Rectangle } | undefined
 const resources = (name: string) => join(app.isPackaged ? join(process.resourcesPath, 'icons') : join(app.getAppPath(), 'build'), name)
+let revision = 0
+const dirty = new Set<Change>()
 const snapshot = (): Snapshot => ({
+  revision, version: app.getVersion(),
   studio: bench.state,
   data: store.data,
   mini,
@@ -32,27 +36,32 @@ const snapshot = (): Snapshot => ({
   fullscreen: !!win && !win.isDestroyed() && win.isFullScreen()
 })
 
-function broadcast(immediate = false) {
+function publish() {
+  publishTimer = undefined
+  if (quitting || !win || win.isDestroyed() || !dirty.size) return
+  if (win.isMinimized() || !win.isVisible()) return
+  revision++
+  const update = selectUpdate(snapshot(), dirty)
+  dirty.clear()
+  win.webContents.send('until:update', update)
+}
+
+function broadcast(immediate = false, key: Change = 'window') {
   if (quitting || !win || win.isDestroyed()) return
+  dirty.add(key)
   if (immediate) {
     clearTimeout(publishTimer)
-    publishTimer = undefined
-    win.webContents.send('until:update', snapshot())
+    publish()
     return
   }
-  if (!publishTimer) {
-    publishTimer = setTimeout(() => {
-      publishTimer = undefined
-      if (!quitting && win && !win.isDestroyed()) win.webContents.send('until:update', snapshot())
-    }, 24)
-  }
+  if (!publishTimer) publishTimer = setTimeout(publish, 24)
 }
 
 function wake(now = Date.now()) {
   const key = dayKey(now)
   if (store.data.days[key]) return
   store.save({ ...store.data, days: { ...store.data.days, [key]: { wake: now, goals: [] } } })
-  broadcast()
+  broadcast(false, 'data')
 }
 
 function onScreen(bounds: Electron.Rectangle) {
@@ -251,7 +260,7 @@ function attachIpc(updateTray: () => void) {
     try { store.save(next) } catch (err) { if (loginChanged) setLogin(previous.autoStart); throw err }
     win.setAlwaysOnTop(mini || next.settings.pinned)
     if (process.platform !== 'linux') win.setOpacity(next.settings.opacity)
-    broadcast(true)
+    broadcast(true, 'data')
     tick()
   })
   ipcMain.handle('until:mini', (e, value: boolean) => { check(e); setMini(value === true) })
@@ -274,7 +283,10 @@ function attachIpc(updateTray: () => void) {
   ipcMain.handle('until:close', e => { check(e); win.close() })
   ipcMain.handle('until:preview', (e, target: string) => { check(e); return previewLocalFile(target) })
   ipcMain.handle('until:ports', e => { check(e); return listListeningPorts() })
-  ipcMain.handle('until:killPid', (e, pid: number) => { check(e); return killProcessByPid(pid) })
+  ipcMain.handle('until:killPid', (e, pid: number) => {
+    check(e)
+    return killProcessByPid(pid)
+  })
   ipcMain.handle('until:agent', (e, prompt: string) => { check(e); return bench.runAgent(prompt, store.data) })
   ipcMain.on('until:drag', (e, stage: string) => {
     if (!trusted(e) || !mini) return
@@ -295,7 +307,7 @@ function attachIpc(updateTray: () => void) {
 async function start() {
   store = new LocalStore(app.getPath('userData'))
   store.data.settings.autoStart = loginEnabled()
-  bench = new Workbench(() => win, navigate, () => broadcast(false))
+  bench = new Workbench(() => win, navigate, key => broadcast(false, key))
   wake()
   const winIcon = process.platform === 'win32' ? resources('icon.ico') : resources('icon.png')
   const initStudio = bench.prefs.bounds.studio
@@ -339,7 +351,10 @@ async function start() {
       }
     })
   })
-  win.once('ready-to-show', () => win.show())
+  win.once('ready-to-show', () => {
+    win.show()
+    bench.start()
+  })
   win.on('move', remember); win.on('resize', remember)
   win.on('maximize', () => broadcast(true))
   win.on('unmaximize', () => broadcast(true))
@@ -349,8 +364,9 @@ async function start() {
     if (!quitting && bench.prefs.config.tray) { event.preventDefault(); win.hide() }
     else if (!quitting) app.quit()
   })
-  win.on('show', () => { wake(); bench.setVisible(true) })
-  win.on('restore', () => { wake(); bench.setVisible(true) })
+  const resumeView = () => { wake(); bench.setVisible(true); broadcast(true) }
+  win.on('show', resumeView)
+  win.on('restore', resumeView)
   win.on('hide', () => bench.setVisible(false))
   win.on('minimize', () => bench.setVisible(false))
   const icon = process.platform === 'darwin' ? nativeImage.createFromPath(resources('trayTemplate.png'))
@@ -378,7 +394,6 @@ async function start() {
       globalShortcut.register('CommandOrControl+Shift+Space', summonPalette)
     }
   } catch { /* ignore shortcut conflict */ }
-  bench.start()
   tick()
   const timer = setInterval(tick, 1000)
   powerMonitor.on('resume', () => { tick(); broadcast(true); if (bench.prefs.config.aiEnabled) void bench.quota.refresh() })

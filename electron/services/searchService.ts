@@ -291,6 +291,7 @@ export class SearchService {
       this.state.error = ''
       this.state.elapsedMs = started ? Math.max(1, Date.now() - started) : 0
       this.state.total = Number(resp.total ?? 0)
+      this.state.resultRevision = id
       this.state.items = Array.isArray(resp.items) ? resp.items : []
       clearTimeout(this.retryTimer)
       this.changed()
@@ -327,6 +328,7 @@ export class SearchService {
     this.state.error = ''
     this.state.elapsedMs = Math.max(1, Date.now() - started)
     this.state.total = res.total
+    this.state.resultRevision = id
     this.state.items = res.items
     this.changed()
   }

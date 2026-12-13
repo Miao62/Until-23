@@ -1,5 +1,6 @@
 import { contextBridge, ipcRenderer } from 'electron'
-import type { Desktop, Snapshot } from '../src/shared/model'
+import type { Desktop } from '../src/shared/model'
+import type { Update } from '../src/shared/updates'
 const until: Desktop = {
   command: command => ipcRenderer.invoke('until:studio', command),
   read: () => ipcRenderer.invoke('until:read'),
@@ -11,7 +12,7 @@ const until: Desktop = {
   close: () => ipcRenderer.invoke('until:close'),
   drag: stage => ipcRenderer.send('until:drag', stage),
   subscribe: listener => {
-    const fn = (_: Electron.IpcRendererEvent, state: Snapshot) => listener(state)
+    const fn = (_: Electron.IpcRendererEvent, state: Update) => listener(state)
     ipcRenderer.on('until:update', fn)
     return () => { ipcRenderer.removeListener('until:update', fn) }
   },

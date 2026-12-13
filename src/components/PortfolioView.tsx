@@ -1,4 +1,4 @@
-import { memo, useId, useMemo, useState } from 'react'
+import { memo, useId, useMemo, useRef, useState } from 'react'
 import { AnimatePresence, motion } from 'framer-motion'
 import {
   Check, Edit3, Eye, EyeOff, FileSpreadsheet, PieChart, Plus,
@@ -229,6 +229,7 @@ export const PortfolioView = memo(function PortfolioView({
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [hoverId, setHoverId] = useState<string | null>(null)
   const [drawer, setDrawer] = useState<'none' | 'add' | 'paste'>('none')
+  const barRef = useRef<HTMLDivElement>(null)
   const [editId, setEditId] = useState<string | undefined>(undefined)
   const [sym, setSym] = useState('')
   const [name, setName] = useState('')
@@ -241,8 +242,16 @@ export const PortfolioView = memo(function PortfolioView({
 
   const summary = useMemo(() => evaluatePortfolio(portfolio), [portfolio])
   const selected = summary.rows.find(row => row.holding.id === selectedId)
+  const unpriced = summary.rows.filter(r => !Number.isFinite(r.quote?.price)).length
+  const cached = summary.rows.filter(r => r.quote?.error && Number.isFinite(r.quote?.price)).length
   const hide = portfolio.hideMoney
   const baseCur = portfolio.baseCurrency
+
+  const openDrawer = (type: 'add' | 'paste') => {
+    // Row and empty-state actions can be several screens below the inline form.
+    barRef.current?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+    setDrawer(type)
+  }
 
   const openAdd = (row?: HoldingValuation) => {
     if (row) {
@@ -258,7 +267,7 @@ export const PortfolioView = memo(function PortfolioView({
       setShares('')
       setCost('')
     }
-    setDrawer('add')
+    openDrawer('add')
   }
 
   const submitHolding = async () => {
@@ -303,7 +312,7 @@ export const PortfolioView = memo(function PortfolioView({
     onDrop={e => void handleDrop(e)}
   >
     {/* Top Control Bar */}
-    <div className="etf-bar">
+    <div className="etf-bar" ref={barRef}>
       <div className="etf-fund-id">
         <span className="etf-badge"><PieChart size={11} />ACTIVE ETF</span>
         {editingTitle ? (
@@ -343,7 +352,7 @@ export const PortfolioView = memo(function PortfolioView({
         <button className="primary compact-btn" onClick={() => void send({ type: 'portfolioImportCsv' })}>
           <Upload size={12} />导入 moomoo CSV
         </button>
-        <button className="subtle compact-btn" onClick={() => setDrawer(d => d === 'paste' ? 'none' : 'paste')}>
+        <button className="subtle compact-btn" onClick={() => drawer === 'paste' ? setDrawer('none') : openDrawer('paste')}>
           <FileSpreadsheet size={12} />粘贴 CSV
         </button>
         <button className="subtle compact-btn" onClick={() => drawer === 'add' ? setDrawer('none') : openAdd()}>
@@ -416,7 +425,7 @@ export const PortfolioView = memo(function PortfolioView({
         <p>导入 moomoo 导出的持仓 CSV（或直接把 CSV 文件拖到这里），系统会自动过滤所有期权仓位，只保留你的正股并实时构建历史净值曲线、标普 500 跑赢对比与权重分布。</p>
         <div className="etf-empty-actions">
           <button className="primary" onClick={() => void send({ type: 'portfolioImportCsv' })}><Upload size={14} />选择 moomoo CSV 文件</button>
-          <button className="subtle" onClick={() => setDrawer('paste')}><FileSpreadsheet size={14} />直接粘贴表格文本</button>
+          <button className="subtle" onClick={() => openDrawer('paste')}><FileSpreadsheet size={14} />直接粘贴表格文本</button>
           <button className="subtle" onClick={() => openAdd()}><Plus size={14} />手动录入几只股票</button>
         </div>
       </motion.div>
@@ -429,7 +438,7 @@ export const PortfolioView = memo(function PortfolioView({
           <section className="etf-summary-card">
             <div className="etf-kpi-top">
               <div>
-                <small>正股总市值 ({baseCur})</small>
+                <small>正股总市值 ({baseCur}){unpriced || cached ? ' · 含估算或缓存' : ''}</small>
                 <strong className="etf-total-val">{fmtMoney(summary.totalMarketValue, baseCur, hide)}</strong>
               </div>
               <div className="etf-kpi-pills">
@@ -517,14 +526,14 @@ export const PortfolioView = memo(function PortfolioView({
                 </button>
 
                 <div className="etf-col-price r">
-                  <b>{currencySign(r.holding.currency)}{r.price.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: r.price < 10 ? 3 : 2 })}</b>
-                  <small className={dayTone}>{fmtPct(r.dayPnlPct)}</small>
+                  <b>{Number.isFinite(r.quote?.price) ? currencySign(r.holding.currency) + r.price.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: r.price < 10 ? 3 : 2 }) : '—'}</b>
+                  <small className={dayTone}>{!Number.isFinite(r.quote?.price) ? '按成本估算' : r.quote?.error || fmtPct(r.dayPnlPct)}</small>
                 </div>
 
                 <div className="etf-col-weight r">
                   <div className="etf-weight-top">
                     <b>{r.weight.toFixed(1)}%</b>
-                    <small>{r.holding.shares} 股 @ {r.holding.cost}</small>
+                    <small>{hide ? '数量与成本已隐藏' : r.holding.shares + ' 股 @ ' + r.holding.cost}</small>
                   </div>
                   <div className="etf-weight-bar"><i style={{ width: Math.min(100, r.weight) + '%', background: r.color }} /></div>
                 </div>
@@ -547,7 +556,7 @@ export const PortfolioView = memo(function PortfolioView({
 
         <div className="page-foot">
           <span>可直接拖拽 moomoo CSV 文件到页面覆盖更新 · 汇率参考 1 USD = {portfolio.fx.usdCny} CNY</span>
-          <span>{portfolio.busy ? '正在同步成分股与历史曲线…' : portfolio.updatedAt ? '更新于 ' + new Date(portfolio.updatedAt).toLocaleTimeString('en-GB') : '等待同步'}</span>
+          <span>{portfolio.busy ? '正在同步成分股与历史曲线…' : unpriced || cached ? '缺价 ' + unpriced + ' 只 · 缓存 ' + cached + ' 只' : portfolio.updatedAt ? '全部更新于 ' + new Date(portfolio.updatedAt).toLocaleTimeString('en-GB') : '等待同步'}</span>
         </div>
       </>
     )}
