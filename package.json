@@ -1,7 +1,7 @@
 {
   "name": "until-23-community",
   "productName": "Until 23 Community",
-  "version": "5.1.4",
+  "version": "5.4.2",
   "description": "Until 23 · 天穹工作台",
   "author": "Until 23",
   "license": "MIT",
@@ -12,8 +12,10 @@
   },
   "scripts": {
     "postinstall": "install-electron",
+    "predev": "npm run native",
     "dev": "electron-vite dev",
     "typecheck": "tsc --noEmit",
+    "pretest": "npm run native",
     "test": "tsx --test tests/*.test.ts",
     "compile": "npm run typecheck && electron-vite build",
     "build": "npm run native && npm run compile && electron-builder --win nsis --x64 --publish never",
@@ -74,7 +76,9 @@
         "to": "tools",
         "filter": [
           "everything-ipc.exe",
-          "sys-telemetry.exe"
+          "sys-telemetry.exe",
+          "process-manager.exe",
+          "rclone.exe"
         ]
       }
     ],

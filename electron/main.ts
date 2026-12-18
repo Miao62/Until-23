@@ -1,8 +1,15 @@
+import { attachDrive } from './services/driveIpc'
+import { Transfer } from './services/transfer'
+import { pipeClient } from './services/pipeClient'
+import type { TransferAction } from '../src/shared/transfer'
+import { mkdir } from 'node:fs/promises'
+import phonePage from './phone.html?raw'
 import { Workbench } from './services/workbench'
 import { previewLocalFile } from './services/filePreview'
-import { killProcessByPid, listListeningPorts } from './services/portInspector'
+import type { TaskId } from '../src/shared/processes'
+import type { PortInfo } from '../src/shared/studio'
 import { tabs, tabEnabled, summary, type Mode, type Tab, type Command } from '../src/shared/studio'
-import { app, BrowserWindow, globalShortcut, ipcMain, Menu, nativeImage, Notification, powerMonitor, screen, Tray } from 'electron'
+import { app, BrowserWindow, dialog, shell, globalShortcut, ipcMain, Menu, nativeImage, net, Notification, powerMonitor, screen, session, Tray } from 'electron'
 import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import type { Action, Snapshot } from '../src/shared/model'
@@ -17,6 +24,8 @@ if (process.platform === 'win32') app.setAppUserModelId(WINDOWS_APP_ID)
 
 const FULL = { width: 440, height: 600 }, MINI = { width: 226, height: 56 }, STUDIO = { width: 1203, height: 733 }
 let win: BrowserWindow, tray: Tray, store: LocalStore
+let transfer: Transfer
+let stopDrive: (() => void) | undefined
 let mini = false
 let bench: Workbench, prior: Mode = 'studio', quitting = false
 let saveTimer: NodeJS.Timeout | undefined, publishTimer: NodeJS.Timeout | undefined
@@ -241,6 +250,46 @@ function attachIpc(updateTray: () => void) {
   const trusted = (event: Electron.IpcMainEvent | Electron.IpcMainInvokeEvent) =>
     event.sender === win.webContents && event.senderFrame === win.webContents.mainFrame
   const check = (e: Electron.IpcMainInvokeEvent) => { if (!trusted(e)) throw Error('无效的窗口。') }
+  stopDrive = attachDrive(win, e => {
+    check(e)
+    if (bench.tab !== 'drive' || mini || quitting) throw Error('请在云盘页操作')
+  })
+  transfer = new Transfer(join(app.getPath('downloads'), 'Until 23 Community 收件箱'), phonePage, () => {
+    if (!win.isDestroyed() && !win.webContents.isDestroyed())
+      win.webContents.send('until:sharing', !!transfer.state().address)
+  })
+  transfer.pipeFetch = pipeClient(url => session.defaultSession.resolveProxy(url), (url, options) => net.fetch(url, options))
+  transfer.offer = (id, sdp) => win.webContents.send('until:offer',id,sdp)
+  ipcMain.on('until:answer',(e,id,sdp)=>{ if (trusted(e)) transfer.answer(id,sdp) })
+  ipcMain.on('until:peer-state',(e,id,open)=>{ if (trusted(e)) transfer.peerState(id,open) })
+  ipcMain.handle('until:peer-request',(e,id,h,body)=>{
+    check(e)
+    return transfer.direct(id,h,body)
+  })
+  ipcMain.handle('until:transfer', async (e, action: TransferAction, value?: string) => {
+    check(e)
+    try {
+      if (action === 'start') await transfer.start(value)
+      if (action === 'stop') transfer.stop()
+      if (action === 'renew') await transfer.renew()
+      if (action === 'remove' && value) transfer.remove(value)
+      if (action === 'pick') {
+        const result = await dialog.showOpenDialog(win, { title: '发给手机', properties: ['openFile','multiSelections'] })
+        if (!result.canceled) return transfer.state(await transfer.add(result.filePaths))
+      }
+      if (action === 'folder') {
+        await mkdir(transfer.folder, { recursive: true })
+        if (await shell.openPath(transfer.folder)) throw Error('无法打开收件箱')
+      }
+      return transfer.state()
+    } catch (err) { return transfer.state(err instanceof Error ? err.message : '操作失败') }
+  })
+  ipcMain.handle('until:drop', async (e, paths: unknown) => {
+    check(e)
+    if (!Array.isArray(paths) || paths.some(p => typeof p !== 'string')) throw Error('无效文件')
+    try { return transfer.state(await transfer.add(paths)) }
+    catch { return transfer.state('请重新开启互传后再试') }
+  })
   ipcMain.handle('until:studio', async (e, c: Command) => {
     check(e)
     await bench.command(c)
@@ -282,10 +331,32 @@ function attachIpc(updateTray: () => void) {
   })
   ipcMain.handle('until:close', e => { check(e); win.close() })
   ipcMain.handle('until:preview', (e, target: string) => { check(e); return previewLocalFile(target) })
-  ipcMain.handle('until:ports', e => { check(e); return listListeningPorts() })
-  ipcMain.handle('until:killPid', (e, pid: number) => {
+  const checkSystem = (e: Electron.IpcMainInvokeEvent) => {
     check(e)
-    return killProcessByPid(pid)
+    if (bench.tab !== 'system' || mini || quitting) throw Error('请在性能页管理进程')
+  }
+  ipcMain.handle('until:ports', e => { checkSystem(e); return bench.processes.ports() })
+  ipcMain.handle('until:port-release', (e, port: PortInfo) => { checkSystem(e); return bench.processes.release(port) })
+  ipcMain.handle('until:process-list', e => { checkSystem(e); return bench.processes.list() })
+  const icons = new Map<string, Promise<string>>()
+  ipcMain.handle('until:process-icon', (e, id: TaskId) => {
+    checkSystem(e)
+    const file = bench.processes.iconSource(id)
+    if (!file) return ''
+    const cached = icons.get(file)
+    if (cached) return cached
+    if (icons.size >= 128) icons.delete(icons.keys().next().value!)
+    const data = app.getFileIcon(file, { size: 'normal' }).then(icon =>
+      icon.isEmpty() ? '' : icon.toDataURL()).catch(() => '')
+    icons.set(file, data)
+    return data
+  })
+  ipcMain.handle('until:process-end', (e, id: TaskId) => { checkSystem(e); return bench.processes.end(id) })
+  ipcMain.handle('until:process-reveal', async (e, id: TaskId) => {
+    checkSystem(e)
+    const path = await bench.processes.location(id)
+    checkSystem(e)
+    shell.showItemInFolder(path)
   })
   ipcMain.handle('until:agent', (e, prompt: string) => { check(e); return bench.runAgent(prompt, store.data) })
   ipcMain.on('until:drag', (e, stage: string) => {
@@ -361,9 +432,11 @@ async function start() {
   win.on('enter-full-screen', () => broadcast(true))
   win.on('leave-full-screen', () => broadcast(true))
   win.on('close', event => {
+    transfer?.stop()
     if (!quitting && bench.prefs.config.tray) { event.preventDefault(); win.hide() }
     else if (!quitting) app.quit()
   })
+  win.webContents.on('render-process-gone', () => transfer?.stop())
   const resumeView = () => { wake(); bench.setVisible(true); broadcast(true) }
   win.on('show', resumeView)
   win.on('restore', resumeView)
@@ -397,7 +470,7 @@ async function start() {
   tick()
   const timer = setInterval(tick, 1000)
   powerMonitor.on('resume', () => { tick(); broadcast(true); if (bench.prefs.config.aiEnabled) void bench.quota.refresh() })
-  app.on('before-quit', () => { if (quitting) return; quitting = true; remember(); clearTimeout(saveTimer); clearTimeout(publishTimer); bench.prefs.write(); bench.close() })
+  app.on('before-quit', () => { if (quitting) return; stopDrive?.(); transfer?.stop(); quitting = true; remember(); clearTimeout(saveTimer); clearTimeout(publishTimer); bench.prefs.write(); bench.close() })
   app.on('will-quit', () => { globalShortcut.unregisterAll(); clearInterval(timer); tray.destroy() })
   const devUrl = process.env.ELECTRON_RENDERER_URL
   if (!app.isPackaged && devUrl) await win.loadURL(devUrl)

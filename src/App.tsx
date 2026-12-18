@@ -4,8 +4,10 @@ import {
   Orbit, PanelLeftOpen, PanelLeftClose, Gauge, MessagesSquare, Clock3,
   ChevronRight, GitBranch, ArrowUpRight, Check, CircleDot, Grid2X2,
   Minimize2, Minus, Pin, Settings2, Sunrise, X, TrendingUp, Cpu, Search,
-  ClipboardList, Command as CmdIcon, Square, Copy, Maximize, Shrink, MoreHorizontal, Play, Pause, RotateCcw, Sunset
+  Cloud, Smartphone, ClipboardList, Command as CmdIcon, Square, Copy, Maximize, Shrink, MoreHorizontal, Play, Pause, RotateCcw, Sunset
 } from 'lucide-react'
+import { DrivePage } from './components/DrivePage'
+import { TransferPage } from './components/TransferPage'
 import { SkyView } from './components/SkyView'
 import { observeState } from './shared/updates'
 import { moonLight } from './shared/astronomy'
@@ -33,16 +35,18 @@ const navIcons: Record<Tab, LucideIcon> = {
   quota: Gauge,
   search: Search,
   clip: ClipboardList,
+  transfer: Smartphone,
+  drive: Cloud,
   room: MessagesSquare,
 }
 
 const NAV_GROUPS: { title: string; items: Tab[] }[] = [
   { title: '节律', items: ['today', 'sky'] },
   { title: '观测', items: ['market', 'system', 'quota'] },
-  { title: '效率', items: ['search', 'clip', 'room'] }
+  { title: '效率', items: ['search', 'clip', 'transfer', 'drive', 'room'] }
 ]
 
-const TAB_ORDER: Tab[] = ['today', 'market', 'system', 'quota', 'search', 'clip', 'room', 'sky']
+const TAB_ORDER: Tab[] = ['today', 'market', 'system', 'quota', 'search', 'clip', 'room', 'drive', 'sky', 'transfer']
 const EASE_SILK = [0.22, 1, 0.36, 1] as const
 const EASE_DRAWER = [0.16, 1, 0.3, 1] as const
 const SPRING_PILL = { type: 'spring' as const, stiffness: 520, damping: 36, mass: 0.72 }
@@ -175,9 +179,9 @@ const TodayView = memo(function TodayView({
     </section>
     <motion.div
       className="lower"
-      initial={{ opacity: 0, y: 10 }}
+      initial={openingAnimations ? { opacity: 0, y: 10 } : false}
       animate={{ opacity: 1, y: 0 }}
-      transition={{ duration: 0.34, delay: 0.08, ease: EASE_SILK }}
+      transition={openingAnimations ? { duration: 0.34, delay: 0.08, ease: EASE_SILK } : { duration: 0 }}
     >
       <div className="wake-row"><span className="wake-item"><Sunrise size={15} /><span>首次唤醒</span><b>{day ? clock(day.wake) : '—'}</b></span>
         <motion.button whileTap={{ scale: 0.96 }} className={'finish ' + (day?.finish ? 'finished' : '')}
@@ -239,7 +243,14 @@ const CompanionClock = memo(function CompanionClock({
   const now = useSecondClock()
   const key = dayKey(now), day = days[key], t = timing(now, settings, day)
   const atmosphere = phase(now, t.over), { label, Icon } = phases[atmosphere]
-  if (compact) {
+  const [short, setShort] = useState(() => window.innerHeight < 700)
+  useEffect(() => {
+    const screen = window.matchMedia('(max-height: 699px)')
+    const update = () => setShort(screen.matches)
+    screen.addEventListener('change', update)
+    return () => screen.removeEventListener('change', update)
+  }, [])
+  if (compact || short) {
     const shortTime = t.display.slice(0, 5)
     return <button type="button" className="companion-strip" onClick={collapseToFocus} title="点击收起为专注态">
       <div className="companion-strip-top">
@@ -285,6 +296,8 @@ const pageVariants = {
 
 export default function App() {
   const [snap, setSnap] = useState<Snapshot | null>(null)
+  const [sharing, setSharing] = useState(false)
+  useEffect(() => window.until.onSharing(setSharing), [])
   const [prefs, setPrefs] = useState(false)
   const [moreOpen, setMoreOpen] = useState(false)
   const moreRef = useRef<HTMLDivElement>(null)
@@ -372,7 +385,7 @@ export default function App() {
           setPaletteOpen(v => !v)
           return
         }
-        const idx = TAB_ORDER.findIndex(tab => tabShortcut[tab] === Number(e.key) && tabEnabled(tab, !!snap?.studio.config.aiEnabled))
+        const idx = TAB_ORDER.findIndex(tab => String(tabShortcut[tab]) === e.key && tabEnabled(tab, !!snap?.studio.config.aiEnabled))
         if (idx >= 0 && idx < TAB_ORDER.length) {
           e.preventDefault()
           setPaletteOpen(false)
@@ -595,12 +608,14 @@ export default function App() {
     system: cpuBadge,
     quota: total.count ? total.count + '/6' : '',
     search: '',
+    drive: '',
+    transfer: sharing ? '共享中' : '',
     clip: studio.clip.items.length ? String(studio.clip.items.length) : '',
     room: studio.room.active ? '热聊' : studio.room.messages.length ? String(studio.room.messages.length) : '',
   }
 
   const signal = (name: Tab) =>
-    name === 'quota' && total.low && total.low.value < 20 ? 'warning'
+    name === 'transfer' && sharing ? 'ok breathe' : name === 'quota' && total.low && total.low.value < 20 ? 'warning'
       : name === 'room' && studio.room.active ? 'ok breathe'
           : name === 'system' && (studio.telemetry.current?.cpu.percent ?? 0) >= 90 ? 'warning'
             : ''
@@ -771,6 +786,8 @@ export default function App() {
                           ? <QuotaPage studio={studio} send={command} />
                           : tab === 'search'
                             ? <SearchPage studio={studio} send={command} copy={copy} focusTick={searchFocusTick} />
+                            : tab === 'drive' ? <DrivePage />
+                            : tab === 'transfer' ? <TransferPage />
                             : tab === 'clip'
                               ? <ClipPage studio={studio} send={command} addGoal={addQuickGoal} notify={setMessage} />
                               : <RoomPage studio={studio} send={command} copy={copy} />}

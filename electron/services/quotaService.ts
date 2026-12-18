@@ -1,4 +1,4 @@
-import { parseAgy } from '../../src/shared/parsers'
+import { readAgyQuota } from './agyQuota'
 import type { Config, Quota, Reading, Studio } from '../../src/shared/studio'
 import type { CodexAccountService } from './codexAccountService'
 import { run, diagnostic } from './process'
@@ -51,11 +51,10 @@ export class QuotaService {
     try {
       const { agy } = await this.paths()
       if (!agy) throw Error('找不到 agy.exe，请检查设置')
-      const env = await cliEnv(true, signal)
-      const r = await run(agy, ['-p', '/usage', '--output-format', 'json'], { env, signal, timeout: 45_000 })
-      if (r.code) throw Error('Antigravity 查询失败，请检查登录和网络')
+      const env = await cliEnv('usage', signal)
+      const rows = await readAgyQuota(args => run(agy, args, { env, signal, timeout: 45_000 }), signal)
       const at = Date.now()
-      this.agy = parseAgy(r.out).map(row => ({ ...row, at }))
+      this.agy = rows.map(row => ({ ...row, at }))
     } catch (e) {
       this.agy = this.agy.map(row => ({ ...row, error: diagnostic(e) }))
     }

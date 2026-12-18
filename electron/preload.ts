@@ -1,7 +1,17 @@
-import { contextBridge, ipcRenderer } from 'electron'
+import './direct'
+import { contextBridge, ipcRenderer, webUtils } from 'electron'
 import type { Desktop } from '../src/shared/model'
 import type { Update } from '../src/shared/updates'
 const until: Desktop = {
+  drive: (action, value) => ipcRenderer.invoke('until:drive', action, value),
+  driveDrop: files => ipcRenderer.invoke('until:drive-drop', files.slice(0, 201).map(f => webUtils.getPathForFile(f))),
+  transfer: (action, value) => ipcRenderer.invoke('until:transfer', action, value),
+  transferDrop: files => ipcRenderer.invoke('until:drop', files.slice(0, 200).map(f => webUtils.getPathForFile(f))),
+  onSharing: cb => {
+    const fn = (_: Electron.IpcRendererEvent, active: boolean) => cb(active)
+    ipcRenderer.on('until:sharing', fn)
+    return () => { ipcRenderer.removeListener('until:sharing', fn) }
+  },
   command: command => ipcRenderer.invoke('until:studio', command),
   read: () => ipcRenderer.invoke('until:read'),
   act: action => ipcRenderer.invoke('until:act', action),
@@ -23,7 +33,11 @@ const until: Desktop = {
   },
   previewFile: path => ipcRenderer.invoke('until:preview', path),
   listPorts: () => ipcRenderer.invoke('until:ports'),
-  killPid: pid => ipcRenderer.invoke('until:killPid', pid),
+  processIcon: id => ipcRenderer.invoke('until:process-icon', id),
+  listProcesses: () => ipcRenderer.invoke('until:process-list'),
+  endProcess: id => ipcRenderer.invoke('until:process-end', id),
+  revealProcess: id => ipcRenderer.invoke('until:process-reveal', id),
+  releasePort: port => ipcRenderer.invoke('until:port-release', port),
   askGemini: prompt => ipcRenderer.invoke('until:agent', prompt)
 }
 contextBridge.exposeInMainWorld('until', until)

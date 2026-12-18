@@ -7,7 +7,7 @@ import type { Data } from '../../src/shared/model'
 import { dayKey } from '../../src/shared/time'
 import { cliEnv } from './proxyHelper'
 import { diagnostic, run } from './process'
-import { killProcessByPid, listListeningPorts } from './portInspector'
+import type { ProcessManager } from './processManager'
 
 const SYSTEM_PROMPT = `你是「Until 23 · 天穹工作台」内置的 Gemini 智能中枢副驾。
 请结合当前软件实时状态，理解用户的自然语言指令，既可以简短回答问题，也可以直接编排多个软件动作并执行。
@@ -45,7 +45,7 @@ export class PaletteAgentService {
   private cwd: string
   private active?: AbortController
 
-  constructor(dataDir: string) {
+  constructor(dataDir: string, private processes: Pick<ProcessManager, 'ports' | 'release'>) {
     this.cwd = join(dataDir, 'palette-agent')
   }
 
@@ -72,7 +72,7 @@ export class PaletteAgentService {
     const now = Date.now()
     const today = ctx.data.days[dayKey(now)]
     const includePorts = /端口|\bports?\b/i.test(prompt)
-    const ports = includePorts ? (await listListeningPorts().catch(() => [])).slice(0, 18) : []
+    const ports = includePorts ? (await this.processes.ports().catch(() => [])).slice(0, 18) : []
 
     const includePortfolio = !ctx.studio.portfolio.hideMoney && /持仓|组合收益|我的基金|我的\s*ETF|portfolio|holdings/i.test(prompt)
     const stateSummary = {
@@ -147,13 +147,13 @@ export class PaletteAgentService {
 
     for (const act of plan.actions) {
       if (act.type === 'killPort') {
-        const currentPorts = ports.length ? ports : await listListeningPorts()
+        const currentPorts = ports.length ? ports : await this.processes.ports()
         const target = currentPorts.find(p => p.port === act.port)
         if (!target) {
           executed.push(`未找到占用 :${act.port} 的监听进程`)
         } else {
-          await killProcessByPid(target.pid)
-          executed.push(`已释放端口 :${act.port} (${target.process})`)
+          const ended = await this.processes.release(target)
+          executed.push(ended ? '已结束 ' + target.process + '（PID ' + target.pid + '）' : '已取消释放端口 ' + act.port)
         }
         continue
       }

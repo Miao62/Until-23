@@ -1,7 +1,7 @@
 import { memo, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import { AnimatePresence, motion } from 'framer-motion'
 import {
-  Calculator, Check, Clipboard, Clock3, Code2, Command as CmdIcon, Copy,
+  Smartphone, Cloud, Calculator, Check, Clipboard, Clock3, Code2, Command as CmdIcon, Copy,
   Cpu, ExternalLink, FileText, Flame, Folder, Gauge, Headphones, Image as ImageIcon,
   Link2, MessagesSquare, Minimize2, Pause, PenLine, Pin, Play, Plus, RotateCcw,
   Search, Sparkles, Sunset, Trash2, TrendingUp, Volume2, VolumeX, X, Zap
@@ -556,6 +556,8 @@ function PaletteRowIcon({ item }: { item: PaletteEntry }) {
       case 'system': return <Cpu size={14} />
       case 'quota': return <Gauge size={14} />
       case 'search': return <Search size={14} />
+      case 'drive': return <Cloud size={14} />
+      case 'transfer': return <Smartphone size={14} />
       case 'clip': return <Clipboard size={14} />
       case 'room': return <MessagesSquare size={14} />
     }
@@ -778,7 +780,7 @@ export const CommandPalette = memo(function CommandPalette({
       tabList.forEach((tab) => {
         const label = tabs[tab]
         const skyMatch = tab === 'sky' && ['天象', '月相', '日落', '节气', '观星', '天象仪', 'observatory'].some(word => word.includes(ql))
-        if (!q || label.includes(q) || tab.includes(ql) || skyMatch) {
+        if (!q || label.includes(q) || tab.includes(ql) || skyMatch || (tab === 'drive' && /google|谷歌|上传|下载|云端/.test(ql)) || (tab === 'transfer' && /手机|传文件|扫码|传输|互传|文件传送/.test(ql))) {
           list.push({
             id: 'tab-' + tab,
             group: '工作台模块',

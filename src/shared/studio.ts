@@ -13,12 +13,14 @@ export const tabs = {
   quota: '额度',
   search: '快搜',
   clip: '剪贴',
+  transfer: '互传',
   room: '圆桌',
-  sky: '天象'
+  sky: '天象',
+  drive: '云盘'
 } as const
 export type Tab = keyof typeof tabs
 export const tabEnabled = (tab: Tab, aiEnabled: boolean) => aiEnabled || (tab !== 'quota' && tab !== 'room')
-export const tabShortcut: Record<Tab, number> = { today: 1, market: 2, system: 3, quota: 4, search: 5, clip: 6, room: 7, sky: 9 }
+export const tabShortcut: Record<Tab, number> = { today: 1, market: 2, system: 3, quota: 4, search: 5, clip: 6, room: 7, drive: 8, sky: 9, transfer: 0 }
 export type Mode = 'focus' | 'studio' | 'mini'
 
 export const members = [
@@ -172,6 +174,7 @@ export interface FilePreview {
 }
 
 export interface PortInfo {
+  started?: string
   port: number
   address: string
   pid: number

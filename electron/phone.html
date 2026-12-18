@@ -1,0 +1,558 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Until 23 · 手机互传</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f4f6fa;color:#172441;font:15px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif}
+main{margin:auto;max-width:560px;padding:22px 18px 32px}
+header,.row,.between,.brand,.state,.file,.button{display:flex;align-items:center}header,.between{justify-content:space-between}
+header{margin:4px 2px 24px}.brand{gap:10px;font-weight:750;font-size:23px}.brand svg{width:38px}
+.state{color:#637089;font-size:13px;gap:7px}.state:before{content:'';height:8px;width:8px;background:#e7a747;border-radius:8px}.ok:before{background:#19b686}
+section{border:1px solid #e5e9f2;border-radius:20px;background:white;padding:20px;margin-bottom:16px}
+h2{font-size:18px;margin:0;font-weight:650}p,.sub,footer{color:#697792;font-size:13px}footer{text-align:center;margin-top:24px}
+.hero{text-align:center;background:linear-gradient(130deg,#e8eeff,#edf5ff);border-color:#d6e2fd;padding:24px 18px}
+.hero p{margin:6px 0 20px}.hero svg{width:116px;display:block;margin:0 auto 10px}
+button,.button,input{border:0;border-radius:12px;font:inherit;padding:13px 15px;cursor:pointer}
+button,.button{background:#305ff5;color:white;font-weight:600;justify-content:center;gap:8px;text-decoration:none}
+button:active,.button:active{opacity:.7}button:disabled{opacity:.45}
+.wide{width:100%}input{display:block;width:100%;text-align:center;font-size:21px;letter-spacing:5px;background:white;margin:20px 0 12px;color:inherit}
+.file{gap:11px;border-top:1px solid #edf0f6;padding:15px 0}.file:first-child{margin-top:16px}.file:last-child{padding-bottom:0}
+.info{min-width:0;flex:1;text-align:left}.name{overflow-wrap:anywhere;font-size:14px;font-weight:550}
+.type{width:40px;height:46px;background:#edf2ff;color:#305ff5;font-size:11px;border-radius:8px;display:grid;place-items:center;font-weight:bold}
+.small{font-size:14px;color:#305ff5;background:#edf2ff;padding:9px 13px;border-radius:10px}.bare{background:none;padding:3px 0;font-size:13px;color:#637089}
+progress{accent-color:#305ff5;width:100%;height:7px;display:block;margin:6px 0 0}
+.err{color:#b73232}.done{color:#128567}#empty{padding:28px 0 12px;text-align:center;margin:0}
+[hidden]{display:none!important}#warn{background:#fff1da;color:#8f5714;padding:12px;border-radius:12px}
+body{background:#f1f5f6;color:#203a45}.hero{background:linear-gradient(130deg,#e3eef1,#ecf4f7);border-color:#d1e1e6}.hero svg{filter:hue-rotate(-28deg) saturate(.55)}button,.button{background:#386b80}.small,.type{color:#34677a;background:#e8f1f4}.bare{background:none}progress{accent-color:#386b80}
+#route{gap:8px;margin:-10px 2px 14px;color:#486677;font-size:13px}
+#retryDirect{flex-shrink:0;font-size:13px;padding:9px 13px}
+.file .button,.file button{flex-shrink:0}
+.file .info .sub{overflow-wrap:anywhere}
+</style>
+<main>
+<header><div class="brand"><svg viewBox="0 0 40 40"><rect width="40" height="40" rx="12" fill="#386b80"/><path d="M12 20a8 8 0 0 1 16 0M8 22h24M12 27h16M16 32h8" fill="none" stroke="white" stroke-width="2" stroke-linecap="round"/><circle cx="30" cy="11" r="1.5" fill="white"/></svg>Until 23</div><div id="status" class="state">连接中</div></header>
+<p id="warn" hidden role="alert"></p>
+<form id="pair" hidden><section class="hero">
+<h2>连接电脑</h2><p>输入电脑上显示的 6 位连接码</p>
+<input id="pin" aria-label="连接码" maxlength="6" autocomplete="off" inputmode="numeric" pattern="[0-9]{6}" required placeholder="000000">
+<button class="wide">连接</button></section></form>
+<div id="app" hidden>
+<div id="route" class="between" hidden><span id="hint" role="status"></span><button class="small" id="retryDirect">重试直连</button></div>
+<section class="hero">
+<svg viewBox="0 0 132 84" fill="none"><ellipse cx="65" cy="76" rx="43" ry="5" fill="#d7e4ff"/>
+<rect x="25" y="21" width="79" height="49" rx="6" stroke="#244dc6" stroke-width="5" fill="#bed7ff"/><path d="M17 68H113L108 75H22Z" fill="#305ff5"/>
+<path d="M53 49 100 7 86 60 70 46 89 21 65 43Z" fill="white" stroke="#305ff5" stroke-linejoin="round" stroke-width="3"/>
+<path d="M14 48 Q31 30 49 46" stroke="#537df5" stroke-width="2" stroke-dasharray="4 5"/>
+<path d="M113 15v12m-6-6h12M15 10v8m-4-4h8" stroke="#769afa" stroke-linecap="round" stroke-width="3"/></svg>
+<h2>发给电脑</h2><p>支持多选，单个文件最大 100 MB</p>
+<button id="choose" class="wide">＋　选择照片或文件</button><input id="files" type="file" multiple hidden>
+</section>
+<section id="queue" hidden><div class="between"><h2>发送记录</h2><button class="bare" id="clear">清除已完成</button></div><div id="jobs"></div></section>
+<section><div class="between"><h2>电脑发来的文件</h2><span class="sub" id="count"></span></div>
+<p id="empty">电脑上添加文件后，这里会自动显示</p>
+<div id="list"></div></section>
+</div>
+<footer>请保持电脑端互传开启，传输时不要锁屏<br>仅在可信的 Wi-Fi 下使用</footer>
+</main>
+<script>
+'use strict';
+const remote=false;
+const $=id=>document.getElementById(id);
+let key=location.hash.slice(1), last='', busy=false, running=false, pending=[];
+try{key=key||sessionStorage.getItem('key')||''; if(key&&remote&&/^[a-zA-Z0-9_-]{43}$/.test(key))sessionStorage.setItem('key',key); history.replaceState(null,'','/')}catch(e){}
+let auth='',aes;
+const utf=new TextEncoder(),str=new TextDecoder();
+const bytes=s=>Uint8Array.from(atob(s),c=>c.charCodeAt(0));
+const hex=b=>Array.from(new Uint8Array(b),v=>v.toString(16).padStart(2,'0')).join('');
+async function crypt(purpose,buffer,encrypt){
+ const iv=encrypt?crypto.getRandomValues(new Uint8Array(12)):buffer.slice(0,12);
+ const opt={name:'AES-GCM',iv,additionalData:utf.encode(purpose)};
+ if(!encrypt)return new Uint8Array(await crypto.subtle.decrypt(opt,aes,buffer.slice(12)));
+ const body=new Uint8Array(await crypto.subtle.encrypt(opt,aes,buffer));
+ const result=new Uint8Array(body.length+12);result.set(iv);result.set(body,12);return result
+}
+async function unpack(p,s){return remote?str.decode(await crypt(p,bytes(s),false)):s}
+
+
+let peer,dc,channelBusy=false,connecting=false,nextAttempt=0,attempts=0,signalRequest;
+let version=-1,backoff=0,slowLink=false,verified=false,pollAbort,inFlight=0,failedPolls=0;
+const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+const directReady=()=>dc?.readyState==='open';
+function showRoute(){
+ if(!remote||!key)return;
+ const ready=directReady();
+ if(!verified&&!ready)return;
+ state(ready?'已直连':connecting?'尝试直连…':'加密中转',true);
+ $('route').hidden=ready;
+ $('retryDirect').disabled=connecting;
+ $('retryDirect').hidden=!window.RTCPeerConnection;
+ $('hint').textContent=connecting?'正在尝试直连，已可传文件':slowLink?'扫码线路较忙，优先用备用线路':'文件在本机加密，可直接发送';
+}
+function disconnect(pc){
+ if(!pc||pc!==peer)return;
+ peer=dc=null;
+ signalRequest?.abort();
+ connecting=false;
+ pc.close();
+ nextAttempt=Date.now()+Math.min(90000,5000*2**Math.min(5,Math.max(0,attempts-1)));
+ showRoute()
+}
+async function gather(pc){
+ if(pc.iceGatheringState==='complete')return;
+ await new Promise(resolve=>{
+  const limit=setTimeout(done,4500);
+  let wait;
+  function done(){clearTimeout(limit);clearTimeout(wait);pc.onicecandidate=null;resolve()}
+  function ready(){wait??=setTimeout(done,180)}
+  pc.onicecandidate=({candidate})=>{
+   if(!candidate)done();
+   else if(candidate.type==='srflx'||candidate.type==='relay')ready()
+  };
+  if(/ typ (?:srflx|relay)\b/.test(pc.localDescription?.sdp||''))ready()
+ })
+}
+async function connect(){
+ if(!remote||!key||!aes||peer||connecting||!window.RTCPeerConnection||Date.now()<nextAttempt||document.hidden)return;
+ connecting=true;attempts++;showRoute();
+ let pc,grace;
+ try{
+  pc=peer=new RTCPeerConnection({iceServers:[{urls:'stun:stun.cloudflare.com:3478'}]});
+  const ch=pc.createDataChannel('until23',{ordered:true});
+  const limit=setTimeout(()=>{if(peer===pc&&dc!==ch)disconnect(pc)},28000);
+  ch.binaryType='arraybuffer';ch.bufferedAmountLowThreshold=262144;
+  ch.onopen=()=>{
+   if(pc!==peer)return;
+   clearTimeout(limit);dc=ch;connecting=false;attempts=0;
+   showRoute();message('');
+   if(pollAbort)pollAbort.abort();else void poll()
+  };
+  ch.onclose=ch.onerror=()=>{clearTimeout(limit);clearTimeout(grace);disconnect(pc)};
+  pc.onconnectionstatechange=()=>{
+   clearTimeout(grace);
+   if(pc.connectionState==='failed'||pc.connectionState==='closed')disconnect(pc);
+   else if(pc.connectionState==='disconnected')grace=setTimeout(()=>disconnect(pc),9000)
+  };
+  await pc.setLocalDescription(await pc.createOffer());
+  await gather(pc);
+  if(pc!==peer)return;
+  const body=await crypt('offer',utf.encode(pc.localDescription.sdp),true);
+  if(pc!==peer)return;
+  signalRequest=new AbortController();
+  const result=await call('/direct',{method:'POST',headers:{'X-Key':auth},body},16500,signalRequest);
+  if(result.status!==200||pc!==peer)throw Error();
+  const sdp=await unpack('answer',result.text);
+  await pc.setRemoteDescription({type:'answer',sdp})
+ }catch(e){
+  if(pc)disconnect(pc);
+  else {connecting=false;nextAttempt=Date.now()+60000;showRoute()}
+ }
+}
+function reconnect(){
+ if(!key||document.hidden)return;
+ if(remote&&!directReady()){disconnect(peer);nextAttempt=0;attempts=0;void connect()}
+ void poll()
+}
+$('retryDirect').onclick=reconnect;
+async function direct(path,body,extra={},progress=()=>{}){
+ const ch=dc,pc=peer;
+ if(!directReady()||channelBusy)throw Error();
+ channelBusy=true;
+ try{
+  return await new Promise((resolve,reject)=>{
+   let reply,out,pos=0,offset=0,timer;
+   const end=()=>{clearTimeout(timer);ch.onmessage=null;ch.onbufferedamountlow=null;ch.removeEventListener('close',fail)};
+   function fail(){end();reject(Error('直连已中断'))}
+   const keep=()=>{clearTimeout(timer);timer=setTimeout(fail,18000)};
+   ch.addEventListener('close',fail);
+   ch.onmessage=({data})=>{
+    try{
+     keep();
+     if(!reply){
+      reply=JSON.parse(data);
+      if(!Number.isInteger(reply.size)||reply.size<0||reply.size>20971548)throw Error();
+      out=new Uint8Array(reply.size);return
+     }
+     if(data==='end'){
+      if(pos!==reply.size)throw Error();
+      end();resolve({status:reply.status,bytes:out});return
+     }
+     if(!(data instanceof ArrayBuffer))throw Error();
+     out.set(new Uint8Array(data),pos);pos+=data.byteLength;
+     if(!body)progress(pos,out.length)
+    }catch(e){fail()}
+   };
+   const pump=()=>{
+    try{
+     keep();
+     if(body){
+      while(offset<body.length){
+       if(ch.bufferedAmount>1048576){ch.onbufferedamountlow=pump;return}
+       const chunk=body.subarray(offset,offset+16384);ch.send(chunk);offset+=chunk.length;
+      }
+     }
+     ch.onbufferedamountlow=null;ch.send('end')
+    }catch(e){fail()}
+    finally{if(body)progress(offset,body.length)}
+   };
+   ch.send(JSON.stringify({path,size:body?.length||0,...extra}));pump()
+  })
+ }catch(e){disconnect(pc);throw e}
+ finally{channelBusy=false}
+}
+
+async function preferDirect(wait){
+ const end=Date.now()+wait;
+ while((connecting||channelBusy)&&Date.now()<end)await sleep(80);
+ return directReady()&&!channelBusy
+}
+async function listFiles(){
+ const path=remote?'/sync/'+version:'/list';
+ if(directReady()&&!channelBusy){
+  try{
+   const res=await direct(path);
+   return {status:res.status,text:str.decode(res.bytes)}
+  }catch(e){}
+ }
+ pollAbort=new AbortController();
+ try{return await call(path,{headers:{'X-Key':remote?auth:key}},remote?10500:6500,pollAbort)}
+ finally{pollAbort=null}
+}
+function failure(status,text){
+ const info=status===401?'连接已失效，请重新扫码':status===404||status===410?'文件已撤回或地址已更新，请重新扫码':
+  status===413?'文件超出大小限制':status===429?'已达到传输上限，请稍后再试':
+  status===409?'文件状态已改变，请稍后重试':status===400?'请检查文件或缩短文件名':'连接中断，请重试';
+ return Object.assign(Error(text&&text.length<90&&!/[<>]/.test(text)?text:info),{status})
+}
+async function readBytes(response,max,update){
+ if(!response.body)throw Error();
+ const reader=response.body.getReader();
+ let n=0;
+ const parts=[];
+ try{
+  while(true){
+   const r=await reader.read();
+   if(r.done)break;
+   n+=r.value.byteLength;
+   if(n>max)throw Error();
+   parts.push(r.value);
+   if(update)update(n,max)
+  }
+ }catch(e){void reader.cancel().catch(()=>{});throw e}
+ if(parts.length===1)return parts[0];
+ const all=new Uint8Array(n);
+ let pos=0;
+ for(const part of parts){all.set(part,pos);pos+=part.byteLength}
+ return all
+}
+function postFile(url,body,headers,progress,signal,pipe=false){
+ return new Promise((resolve,reject)=>{
+  const x=new XMLHttpRequest();
+  const abort=()=>x.abort();
+  x.open('POST',url);
+  for(const h in headers)x.setRequestHeader(h,headers[h]);
+  x.timeout=remote?240000:300000;
+  if(!pipe||body.length>=524288)x.upload.onprogress=e=>{if(e.lengthComputable&&e.total)progress(e.loaded,e.total)};
+  x.onprogress=e=>{if(e.loaded>8192)x.abort()};
+  x.onloadend=()=>{
+   signal?.removeEventListener('abort',abort);
+   if(x.status===200)resolve(x.responseText);
+   else reject(failure(x.status,pipe?'':x.responseText))
+  };
+  if(signal?.aborted)return reject(Error());
+  signal?.addEventListener('abort',abort,{once:true});
+  x.send(body)
+ })
+}
+async function usePipe(req,report){
+ const ticket=hex(crypto.getRandomValues(new Uint8Array(24)));
+ const {path,size,body,extra}=req;
+ const url='https://ppng.io/'+ticket;
+ const control=await crypt('pipe',utf.encode(JSON.stringify({ticket,path,size,...extra})),true);
+ const ctrl=new AbortController(),signal=ctrl.signal;
+ let timer,ok=false;
+ const reset=ms=>{clearTimeout(timer);timer=setTimeout(()=>ctrl.abort(),ms)};
+ const update=(n,m)=>{reset(24000);report(n,m)};
+ reset(19000);
+ try{
+  const receipt=(async()=>{
+   // A slow transfer keeps its original ticket. Checking the receipt again
+   // sends only the small control message, never another copy of the file.
+   let check=false;
+   for(let i=0;i<36;i++){
+    let r;
+    try{
+     r=await fetch(check?'/pipe-status':'/pipe',{method:'POST',body:control,headers:{'X-Key':auth},signal,redirect:'error'})
+    }catch(e){
+     if(signal.aborted||!check)throw e;
+     await sleep(500);continue
+    }
+    const text=str.decode(await readBytes(r,8192));
+    if(!r.ok)throw failure(r.status,text);
+    if(r.status===200)return text;
+    if(r.status!==202)throw Error();
+    check=true;
+    if(body&&Number(text)>=0&&Number(text)<=size){
+     reset(25000);
+     report(Number(text),size)
+    }
+   }
+   throw Error()
+  })();
+  const data=body?postFile(url,body,{},update,signal,true):
+   fetch(url,{credentials:'omit',referrerPolicy:'no-referrer',redirect:'error',signal,cache:'no-store'}).then(async r=>{
+    if(!r.ok)throw Error();
+    const buf=await readBytes(r,size,update);
+    if(buf.length!==size)throw Error();
+    return buf
+   });
+  // Require the desktop's authenticated save receipt, never the relay's HTTP
+  // success. Downloads are authenticated by the file tag itself.
+  const keepWaiting=()=>new Promise(()=>{});
+  const result=await Promise.race(body?[receipt,data.then(keepWaiting)]:[data,receipt.then(keepWaiting)]);
+  ok=true;
+  return result
+ }finally{
+  clearTimeout(timer);ctrl.abort();
+  if(!ok)void call('/cancel-pipe',{method:'POST',headers:{'X-Key':auth,'X-Ticket':ticket}},4500).catch(()=>{})
+ }
+}
+async function tunnel(req,report){
+ const ctrl=new AbortController(),signal=ctrl.signal;
+ let timer;
+ const update=(n,m)=>{
+  clearTimeout(timer);
+  timer=setTimeout(()=>ctrl.abort(),26000);
+  if(m)report(n,m)
+ };
+ update(0,0);
+ try{
+  if(req.body){
+   return await postFile('/put',req.body,{'X-Key':auth,'X-Id':req.extra.id,'X-Name':req.extra.name,'X-Size':String(req.size),...(req.extra.original?{'X-Original':String(req.extra.original)}:{})},update,signal)
+  }
+  const response=await fetch(req.path,{headers:{'X-Key':auth},signal,redirect:'error',cache:'no-store'});
+  if(!response.ok)throw failure(response.status);
+  const data=await readBytes(response,req.size,update);
+  if(data.length!==req.size)throw Error();
+  return data
+ }finally{clearTimeout(timer);ctrl.abort()}
+}
+function reporter(job,label,up){
+ const start=performance.now();
+ let last=0;
+ job.info.textContent=label+' · '+(up?'发送中…':'接收中…');
+ job.bar.hidden=false;
+ job.bar.removeAttribute('value');
+ return (n,max)=>{
+  const now=performance.now();
+  if(n!==max&&now-last<125)return;
+  last=now;
+  const pc=Math.min(100,Math.round(n*100/max));
+  job.bar.value=pc;
+  const speed=now-start>400&&n?size(Math.floor(n*1000/(now-start)))+'/s':'';
+  job.info.textContent=label+' · '+(n===max?(up?'等待电脑保存…':'校验中…'):pc+'%'+(speed?' · '+speed:''))
+ }
+}
+async function transferFile(req,job){
+ inFlight++;
+ const {path,body,extra}=req;
+ async function attempt(route){
+  const report=reporter(job,route,!!body);
+  let result;
+  if(route==='直连'){
+   const r=await direct(path,body,extra,report);
+   if(r.status!==200)throw failure(r.status,str.decode(r.bytes));
+   result=body?str.decode(r.bytes):r.bytes
+  }else if(route==='加密中转')result=await usePipe(req,report);
+  else result=await tunnel(req,report);
+  const plain=body?await unpack('saved:'+extra.id,result):await crypt('file:'+path.slice(3),result,false);
+  job.route=route;
+  return plain
+ }
+ function check(e){
+  if(e.status===401)reset(e.message);
+  if(!key||[400,401,404,410,413,429].includes(e.status))throw e
+ }
+ try{
+  if(connecting)job.info.textContent='正在尝试直连…';
+  if(await preferDirect(req.size<65536?1200:3700)){
+   try{return await attempt('直连')}catch(e){check(e)}
+  }
+  if(Date.now()>=backoff){
+   try{return await attempt('加密中转')}catch(e){
+    check(e);
+    if(e.status!==409)backoff=Date.now()+45000;
+    await sleep(350)
+   }
+  }
+  if(await preferDirect(400)){
+   try{return await attempt('直连')}catch(e){check(e)}
+  }
+  try{return await attempt('备用中转')}catch(e){
+   check(e);
+   if(directReady()&&!channelBusy)return await attempt('直连');
+   throw e
+  }
+ }finally{inFlight--}
+}
+async function download(a,i,name,job){
+ if(a.dataset.ready||a.dataset.active)return;
+ a.dataset.active='1';a.textContent='接收中';job.info.className='sub';
+ try{
+  const plain=await transferFile({path:'/f/'+i.id,size:i.size+28},job);
+  if(plain.length!==i.size)throw Error();
+  const url=URL.createObjectURL(new Blob([plain],{type:'application/octet-stream'}));
+  job.info.textContent=job.route+' · '+size(i.size)+' · 已接收';
+  a.href=url;a.download=name;a.dataset.ready='1';a.textContent='保存';a.onclick=null;
+  a.click();
+  setTimeout(()=>{URL.revokeObjectURL(url);a.href='#';a.textContent='下载';delete a.dataset.ready;a.onclick=e=>{e.preventDefault();download(a,i,name,job)}},60000);
+ }catch(e){a.textContent='重试';job.info.className='sub err';job.info.textContent=e.status?e.message:'接收失败，请检查网络后重试'}
+ finally{delete a.dataset.active;job.bar.hidden=true}
+}
+function message(m){$('warn').textContent=m;$('warn').hidden=!m}
+function state(t,ok){$('status').textContent=t;$('status').className=ok?'state ok':'state'}
+function reset(m){
+ key='';disconnect(peer);last='';verified=false;version=-1;try{sessionStorage.removeItem('key')}catch(e){}
+ $('app').hidden=true;$('pair').hidden=remote;state('未连接');message(m);
+ pending.splice(0).forEach(j=>{j.info.textContent='连接已过期，请重新选择';j.file=null});
+}
+function size(n){return n>=1048576?(n/1048576).toFixed(1)+' MB':n>=1024?Math.ceil(n/1024)+' KB':n+' B'}
+function node(p,t,cls,txt){let e=document.createElement(t);e.className=cls;e.textContent=txt||'';p.appendChild(e);return e}
+function row(parent,name,len){
+ let r=node(parent,'div','file'),suffix=name.match(/\.([a-zA-Z0-9]{1,4})$/);
+ node(r,'span','type',suffix?suffix[1].toUpperCase():'FILE');
+ let col=node(r,'div','info'),title=node(col,'div','name',name),info=node(col,'div','sub',size(len));return {r,col,title,info}
+}
+async function call(url,opt,timeout=remote?12000:6500,ct=new AbortController()){
+ const timer=setTimeout(()=>ct.abort(),timeout);
+ try{
+  const res=await fetch(url,{signal:ct.signal,cache:'no-store',redirect:'error',...opt});
+  return {status:res.status,text:str.decode(await readBytes(res,524288))}
+ }finally{clearTimeout(timer)}
+}
+function renderFiles(items){
+ const list=$('list');
+ $('empty').hidden=!!items.length;$('count').textContent=items.length+' 个';
+ // Preserve progress and ready-to-save blobs when another file is queued.
+ const existing=new Map(Array.from(list.children,x=>[x.dataset.id,x]));
+ for(const i of items){
+  if(existing.has(i.id)){
+   list.appendChild(existing.get(i.id));existing.delete(i.id);continue
+  }
+  const name=decodeURIComponent(i.name),v=row(list,name,i.size),a=node(v.r,'a','button small','下载');
+  v.r.dataset.id=i.id;
+  if(remote){
+   v.bar=node(v.col,'progress','');v.bar.max=100;v.bar.hidden=true;
+   a.href='#';a.onclick=e=>{e.preventDefault();void download(a,i,name,v)}
+  }else{a.href='/f/'+i.id;a.download=name}
+ }
+ for(const row of existing.values())row.remove()
+}
+async function poll(){
+ if(!key||busy||channelBusy||inFlight)return;
+ busy=true;
+ let retry=false;
+ try{
+  if(remote&&!aes){
+   if(!crypto.subtle)return reset('请用最新版 Edge 或其他系统浏览器重新扫码');
+   auth=hex(await crypto.subtle.digest('SHA-256',utf.encode(key)));
+   aes=await crypto.subtle.importKey('raw',bytes(key.replace(/-/g,'+').replace(/_/g,'/')+'='),'AES-GCM',false,['encrypt','decrypt'])
+  }
+  if(remote)void connect();
+  const res=await listFiles();
+  if(res.status===401&&!directReady())return reset('请重新扫码连接');
+  if(res.status!==200)throw Error();
+  if(remote){
+   const sync=JSON.parse(await unpack('sync',res.text));
+   if(sync.files)renderFiles(sync.files);
+   version=sync.version;slowLink=!!sync.busy;
+   if(sync.pipe===false)backoff=Math.max(backoff,Date.now()+5000);
+   verified=true;showRoute()
+  }else{
+   if(last!==res.text){renderFiles(JSON.parse(res.text));last=res.text}
+   state('已连接电脑',true)
+  }
+  failedPolls=0;message('');$('pair').hidden=true;$('app').hidden=false;
+  try{sessionStorage.setItem('key',key)}catch(e){}
+ }catch(e){
+  if(directReady()){showRoute();retry=e.name==='AbortError';return}
+  failedPolls++;
+  state('正在重连');
+  message(remote?(failedPolls>1?'电脑地址可能已变更，请扫描电脑上最新的二维码。':'暂时连不上电脑，正在重试…'):'暂时连不上电脑，请检查 Wi-Fi 和电脑端是否开启。')
+ }finally{busy=false;if(retry)void poll()}
+}
+$('pair').onsubmit=async e=>{
+ e.preventDefault();let b=e.target.querySelector('button');b.disabled=true;
+ try{let res=await call('/pair',{method:'POST',headers:{'X-Code':$('pin').value}});
+ if(res.status!==200)return message(res.text);
+ key=res.text;$('pin').value='';await poll()}catch(e){message('连接失败，请重新扫码')}finally{b.disabled=false}
+};
+async function prepareUpload(f,id,name){
+ const extra={id,name};
+ let source=await f.arrayBuffer();
+ // Compression happens before encryption. Only text-like formats are tried.
+ // Already encoded photos, videos and archives are transmitted unchanged.
+ if(!directReady()&&f.size>=65536&&window.CompressionStream&&
+    /\.(?:txt|log|md|csv|tsv|jsonl?|ndjson|xml|html?|svg|yml|yaml|sql|rtf|ini|css|js|ts|py|java|c|cpp|srt)$/i.test(f.name)){
+  try{
+   const stream=new Blob([source]).stream().pipeThrough(new CompressionStream('gzip'));
+   const packed=await new Response(stream).arrayBuffer();
+   if(packed.byteLength<source.byteLength*.92){extra.original=source.byteLength;source=packed}
+  }catch(e){/* Older browsers can always send the original bytes. */}
+ }
+ const purpose='upload:'+id+(extra.original?':gzip:'+extra.original:'');
+ const body=await crypt(purpose,source,true);
+ return {path:'/put',size:body.length,body,extra}
+}
+async function next(){
+ if(running||!pending.length||!key)return;
+ const j=pending.shift(),f=j.file;
+ running=true;j.info.className='sub';
+ try{
+  let actual;
+  const filename=encodeURIComponent(f.name);
+  if(remote){
+   j.info.textContent='正在加密…';
+   // Reuse the upload id across automated fallback AND a tap on Retry. A lost
+   // receipt must not create a second copy on the computer.
+   const id=j.id??=hex(crypto.getRandomValues(new Uint8Array(16)));
+   const name=btoa(String.fromCharCode(...await crypt('name:'+id,utf.encode(filename),true)));
+   actual=await transferFile(await prepareUpload(f,id,name),j)
+  }else{
+   actual=await postFile('/put',f,{'X-Name':filename,'X-Key':key},reporter(j,'局域网',true))
+  }
+  j.title.textContent=actual;
+  j.info.textContent=(j.route?j.route+' · ':'')+'已保存至 Until 23 Community 收件箱 · '+size(f.size);
+  j.info.className='sub done';j.r.dataset.finished=1;j.file=null
+ }catch(e){
+  j.info.className='sub err';
+  j.info.textContent=e.status?e.message:'未确认保存，请检查收件箱或重试';
+  if(e.status===401&&key)reset(e.message);
+  if(key){
+   const retry=node(j.r,'button','small','重试');
+   retry.onclick=()=>{retry.remove();j.info.textContent='等待发送';pending.push(j);void next()}
+  }else j.file=null
+ }finally{j.bar.hidden=true;running=false;void next()}
+}
+$('choose').onclick=()=>$('files').click();
+$('files').onchange=e=>{
+ for(let f of e.target.files){
+  $('queue').hidden=false;
+  let j=row($('jobs'),f.name,f.size);
+  if(f.size>(remote?20971520:104857600)){j.info.className='sub err';j.info.textContent=remote?'超过 20 MB，已跳过':'超过 100 MB，已跳过';j.r.dataset.finished=1;continue}
+  j.bar=node(j.col,'progress','');j.bar.max=100;j.bar.hidden=true;j.info.textContent='等待发送';j.file=f;pending.push(j)
+ }
+ e.target.value='';next()
+};
+$('clear').onclick=()=>{document.querySelectorAll('[data-finished]').forEach(e=>e.remove());$('queue').hidden=!$('jobs').childElementCount};
+if(remote){
+ document.querySelector('#app .hero p').textContent='在本机加密后发送，单个文件最大 20 MB';
+ document.querySelector('footer').textContent='文件和文件名在设备端加密。localhost.run 提供连接页面，无法直连时可由 ppng.io 转发密文。请保持两端在线。';
+}
+if(key)poll();else reset(remote?'请用手机相机重新扫描电脑上的二维码':'');
+setInterval(()=>{if(!document.hidden)void poll()},remote?3500:2500);
+window.addEventListener('online',()=>{backoff=0;reconnect()});
+document.addEventListener('visibilitychange',()=>{if(!document.hidden){if(connecting)void poll();else reconnect()}});
+navigator.connection?.addEventListener('change',()=>{if(!directReady()&&!connecting&&Date.now()>=nextAttempt)reconnect()})
+</script>
+</html>

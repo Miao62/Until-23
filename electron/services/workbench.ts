@@ -1,4 +1,5 @@
-import { app, BrowserWindow, shell } from 'electron'
+import { ProcessManager } from './processManager'
+import { app, BrowserWindow, dialog, shell } from 'electron'
 import { join, extname } from 'node:path'
 import { tabs, tabEnabled, type Command, type Studio, type Mode, type Tab } from '../../src/shared/studio'
 import { Preferences } from './preferences'
@@ -39,6 +40,7 @@ export class Workbench {
   fed: FedMacroService
   portfolio: PortfolioService
   telemetry: TelemetryService
+  processes: ProcessManager
   search: SearchService
   clip: ClipboardService
   agent: PaletteAgentService
@@ -67,7 +69,19 @@ export class Workbench {
     this.telemetry = new TelemetryService(this.toolsDir, emit('telemetry'))
     this.search = new SearchService(this.toolsDir, this.config, emit('search'))
     this.clip = new ClipboardService(dataDir, emit('clip'))
-    this.agent = new PaletteAgentService(dataDir)
+    this.processes = new ProcessManager(this.toolsDir, async (row, port) => {
+      const win = this.window()
+      if (this.closed || win.isDestroyed() || !win.isVisible()) return false
+      const result = await dialog.showMessageBox(win, {
+        type: 'warning', title: 'Until 23 · 结束进程',
+        message: '确定结束 ' + row.name + '（PID ' + row.pid + '）吗？',
+        detail: (port ? '释放端口 ' + port + ' 将结束占用该端口的进程。\n' : '') +
+          '未保存的内容可能会丢失，相关应用可能会关闭。\n\n' + row.image,
+        buttons: ['取消', '结束进程'], defaultId: 0, cancelId: 0, noLink: true
+      })
+      return result.response === 1 && !this.closed && !win.isDestroyed()
+    })
+    this.agent = new PaletteAgentService(dataDir, this.processes)
   }
 
   private createAiServices(dataDir: string) {

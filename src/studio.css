@@ -176,6 +176,18 @@
 .companion-strip-bar i{display:block;height:100%;border-radius:inherit;background:var(--accent);transition:width .35s ease}
 
 /* Studio Grouped Vertical Nav */
+.companion-clock,.companion-strip{flex-shrink:0}
+@media(max-height:789px){
+  .companion .grouped-nav{margin-top:10px;gap:9px}
+  .companion .grouped-nav button{height:clamp(27px,calc(9vh - 36px),34px)}
+}
+@media(max-height:590px){
+  .companion{padding-block:8px}
+  .companion .grouped-nav{margin-top:6px;gap:5px}
+  .companion .nav-group{gap:1px}
+  .companion .nav-group-title{padding-bottom:0}
+  .companion .grouped-nav button{height:clamp(25px,calc(6vh - 6px),28px)}
+}
 .grouped-nav{display:flex;flex-direction:column;gap:var(--sp-3);margin-top:var(--sp-3)}
 .nav-group{display:grid;gap:2px}
 .nav-group-title{

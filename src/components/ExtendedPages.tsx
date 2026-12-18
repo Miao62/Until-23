@@ -26,6 +26,7 @@ import type { DailyBar } from '../shared/dailyBars'
 import { MacroView } from './MacroView'
 import { FedView } from './FedView'
 import { MarketIntroOverlay, type IntroPhase } from './MarketIntroOverlay'
+import { ProcessPanel } from './ProcessPanel'
 import { SystemIntroOverlay } from './SystemIntroOverlay'
 
 const EASE_OUT = [0.22, 1, 0.36, 1] as const
@@ -560,6 +561,7 @@ export const SystemPage = memo(function SystemPage({ telemetry: tel, openingEnab
 }) {
   const cur = tel.current
   const hist = tel.history
+  const [manager, setManager] = useState<string | null>(null)
   const [rightTab, setRightTab] = useState<'proc' | 'ports'>('proc')
   const [ports, setPorts] = useState<PortInfo[]>([])
   const [portBusy, setPortBusy] = useState(false)
@@ -580,6 +582,11 @@ export const SystemPage = memo(function SystemPage({ telemetry: tel, openingEnab
     setIntroKey(k => k + 1)
   }
 
+  const selectView = (query: string | null) => {
+    if (pageRef.current) pageRef.current.scrollTop = 0
+    setManager(query)
+  }
+
   const refreshPorts = async () => {
     setPortBusy(true)
     try {
@@ -593,8 +600,8 @@ export const SystemPage = memo(function SystemPage({ telemetry: tel, openingEnab
   }
 
   useEffect(() => {
-    if (rightTab === 'ports') void refreshPorts()
-  }, [rightTab])
+    if (rightTab === 'ports' && manager === null) void refreshPorts()
+  }, [rightTab, manager])
 
   const filteredPorts = useMemo(() => {
     const q = portQuery.trim().toLowerCase()
@@ -604,8 +611,8 @@ export const SystemPage = memo(function SystemPage({ telemetry: tel, openingEnab
 
   const killPort = async (p: PortInfo) => {
     try {
-      await window.until.killPid(p.pid)
-      notify?.(`已释放端口 :${p.port} (${p.process})`)
+      const ended = await window.until.releasePort(p)
+      if (ended) notify?.(`已结束 ${p.process}（PID ${p.pid}）`)
       void refreshPorts()
     } catch (e) {
       notify?.((e as Error).message.replace(/^.*?Error: /, ''))
@@ -618,13 +625,27 @@ export const SystemPage = memo(function SystemPage({ telemetry: tel, openingEnab
   return <div className={'sys-viewport' + (introActive ? ' is-sys-intro' : '')}>
     <div ref={pageRef} className="page system-page" onFocusCapture={introActive ? finishIntro : undefined}>
     <div className="page-head">
-      <div><p className="eyebrow" onClick={replayIntro} title="重播芯片核心开场动画">SYSTEM TELEMETRY</p><h1>系统性能</h1></div>
-      <div className="sys-badge">
+      <div className="mkt-head-left">
+        <div><p className="eyebrow" onClick={replayIntro} title="重播芯片核心开场动画">SYSTEM TELEMETRY</p><h1>系统性能</h1></div>
+        <div className="mkt-mode-switch pm-views" role="group" aria-label="性能视图">
+          <button className={manager === null ? 'on' : ''} aria-pressed={manager === null} onClick={() => selectView(null)}>
+            <Activity size={14}/>性能概览
+          </button>
+          <button className={manager !== null ? 'on' : ''} aria-pressed={manager !== null} onClick={() => selectView('')}>
+            <Monitor size={14}/>进程管理
+          </button>
+        </div>
+      </div>
+      {manager !== null && cur ? <div className="pm-totals">
+        <span>CPU <b>{cur.cpu.percent.toFixed(1)}%</b></span>
+        <span>内存 <b>{cur.memory.percent.toFixed(1)}%</b></span>
+      </div> : <div className="sys-badge">
         <i className={'signal ' + (cur ? 'ok breathe' : 'quiet')} />
         <span>{cur ? `已运行 ${fmtUptime(cur.uptimeSec)} · ${cur.cpu.processes} 进程` : '正在初始化采样…'}</span>
-      </div>
+      </div>}
     </div>
 
+    {manager !== null ? <ProcessPanel initialQuery={manager} active={tel.active} notify={notify} /> : <>
     {tel.error && <p className="inline-error">{tel.error}</p>}
 
     <div className="sys-grid">
@@ -731,11 +752,11 @@ export const SystemPage = memo(function SystemPage({ telemetry: tel, openingEnab
         {rightTab === 'proc' ? (
           <div className="proc-list">
             {(cur?.top ?? []).map(p => (
-              <div key={p.name} className="proc-row" title={processTip(p)}>
+              <button key={p.name} className="proc-row" title={processTip(p) + ' · 查看进程'} onClick={() => selectView(p.name)}>
                 <span className="proc-name">{p.name}{p.count > 1 && <em>×{p.count}</em>}</span>
                 <span className="proc-cpu">{p.cpu.toFixed(1)}%</span>
                 <span className="proc-mem">{p.memMb >= 1024 ? (p.memMb / 1024).toFixed(2) + ' GB' : p.memMb + ' MB'}</span>
-              </div>
+              </button>
             ))}
             {!cur?.top?.length && <p className="muted">正在统计活跃进程…</p>}
           </div>
@@ -759,6 +780,7 @@ export const SystemPage = memo(function SystemPage({ telemetry: tel, openingEnab
         )}
       </section>
     </div>
+    </>}
     </div>
     {introActive && <SystemIntroOverlay key={introKey} pageRef={pageRef} onDone={finishIntro} />}
   </div>

@@ -10,8 +10,11 @@ import { members, studioDefaults, tabs, tabEnabled, tabShortcut, type Tab } from
 
 test('社区版首次启动时只展示基础模块，并保留原有快捷键与圆桌模型', () => {
   const visible = (Object.keys(tabs) as Tab[]).filter(tab => tabEnabled(tab, false))
-  assert.deepEqual(visible, ['today', 'market', 'system', 'search', 'clip', 'sky'])
+  assert.deepEqual(visible, ['today', 'market', 'system', 'search', 'clip', 'transfer', 'sky', 'drive'])
   assert.equal(tabShortcut.sky, 9)
+  assert.equal(tabShortcut.drive, 8)
+  assert.equal(tabShortcut.transfer, 0)
+  assert.equal(new Set(Object.values(tabShortcut)).size, Object.keys(tabs).length)
   assert.equal(tabShortcut.system, 3)
   assert.equal(tabEnabled('room', true), true)
   assert.equal(members[2].alias, 'Astra')

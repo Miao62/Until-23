@@ -40,6 +40,11 @@ export type Action =
 import type { Studio, Command, FilePreview, PortInfo, AgentPlanResult } from "./studio"
 export interface Snapshot { revision: number; version: string; studio: Studio; data: Data; mini: boolean; platform: string; maximized?: boolean; fullscreen?: boolean }
 export interface Desktop {
+  drive(action: import('./drive').DriveAction, value?: string): Promise<import('./drive').DriveState>
+  driveDrop(files: File[]): Promise<import('./drive').DriveState>
+  transfer(action: import('./transfer').TransferAction, value?: string): Promise<import('./transfer').TransferState>
+  transferDrop(files: File[]): Promise<import('./transfer').TransferState>
+  onSharing(cb: (active: boolean) => void): () => void
   command(command: Command): Promise<void>
   read(): Promise<Snapshot>
   act(action: Action): Promise<void>
@@ -53,7 +58,11 @@ export interface Desktop {
   onPalette(listener: () => void): () => void
   previewFile(path: string): Promise<FilePreview>
   listPorts(): Promise<PortInfo[]>
-  killPid(pid: number): Promise<void>
+  processIcon(id: import('./processes').TaskId): Promise<string>
+  listProcesses(): Promise<import('./processes').TaskRow[]>
+  endProcess(id: import('./processes').TaskId): Promise<boolean>
+  revealProcess(id: import('./processes').TaskId): Promise<void>
+  releasePort(port: PortInfo): Promise<boolean>
   askGemini?: (prompt: string) => Promise<AgentPlanResult>
 }
 declare global { interface Window { until: Desktop } }
