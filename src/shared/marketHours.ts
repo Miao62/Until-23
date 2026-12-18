@@ -148,6 +148,7 @@ export function parseBinanceBtcTicker(
     currency: 'USDT',
     marketState: 'REGULAR',
     source: 'binance',
+    tickAt: Number(data.closeTime) || undefined,
     live: true,
     points,
     times,
@@ -202,6 +203,8 @@ export function parseKrakenBtcTicker(
     currency: asset.currency,
     marketState: 'REGULAR',
     source: 'kraken',
+    // This ticker has no trade time. Only stamp a newly observed price.
+    tickAt: prev?.source === 'kraken' && prev.price === price ? prev.tickAt : now,
     live: true,
     points,
     times,

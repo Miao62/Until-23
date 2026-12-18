@@ -1,4 +1,5 @@
 import { net, Notification } from 'electron'
+import { MinuteFeed } from './minuteFeed'
 import { randomUUID } from 'node:crypto'
 import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -161,6 +162,27 @@ export class MarketService {
     sourceLabel: '双通道实时行情',
     liveIds: openLiveAssetIds(MARKET_ASSETS)
   }
+  private minutes = new MinuteFeed(async (url, signal, referer) => {
+    const headers: Record<string, string> = { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36' }
+    if (referer) headers.Referer = referer
+    const options = { headers, cache: 'no-store' as const, signal: AbortSignal.any([signal, AbortSignal.timeout(4500)]) }
+    // The futures JSON endpoint is available via Node HTTPS in the main process.
+    const response = url.startsWith('https://gu.sina.cn/ft/api/')
+      ? await fetch(url, { ...options, redirect: 'error' })
+      : await net.fetch(url, options)
+    if (!response.ok) throw Error('HTTP ' + response.status)
+    return response.json()
+  }, view => {
+    this.state.minutes = view
+    if (!this.closed) this.changed()
+  })
+
+  watchMinutes(id: MarketAssetId, enabled: boolean) {
+    this.minutes.watch(id, enabled)
+    const retry = enabled && this.state.minutes?.id === id && this.state.minutes.failed
+    this.minutes.sync(this.active && !this.closed, this.state.quotes, retry)
+  }
+
   private alertsFile?: string
   private timer?: NodeJS.Timeout
   private liveTimer?: NodeJS.Timeout
@@ -271,6 +293,7 @@ export class MarketService {
       return { ...q, live, streaming: false, error: stale && live ? '行情延迟，正在重试' : q.error }
     })
     this.state.liveIds = ids
+    this.minutes.sync(true, this.state.quotes)
     if (changed) this.changed()
     const traditional = MARKET_ASSETS.filter(a => a.sina && open.has(a.id))
     void this.pollFeed('btc', [BTC_ASSET])
@@ -322,6 +345,8 @@ export class MarketService {
     })
     if (!changed) return
     if (fresh.length) {
+      this.minutes.record(fresh)
+      this.minutes.sync(true, this.state.quotes)
       this.state.updatedAt = now
       this.evaluateAlerts(fresh)
     }
@@ -332,6 +357,7 @@ export class MarketService {
   setActive(active: boolean) {
     if (this.active === active || this.closed) return
     this.active = active
+    if (!active) this.minutes.sync(false, this.state.quotes)
     this.generation++
     clearInterval(this.liveTimer)
     this.liveTimer = undefined
@@ -358,6 +384,7 @@ export class MarketService {
 
   async refresh(manual = true) {
     if (this.closed) return
+    if (manual && this.active) this.minutes.sync(true, this.state.quotes, true)
     const daily = (manual || this.active) ? this.refreshDaily(manual) : undefined
     if (this.state.busy) return daily
     this.state.busy = true
@@ -412,6 +439,7 @@ export class MarketService {
         return next
       })
       this.state.liveIds = currentIds
+      this.minutes.sync(this.active, this.state.quotes)
       if (fresh.length) this.state.updatedAt = now
       this.state.sourceLabel = summarizeSources(this.state.quotes)
       this.evaluateAlerts(fresh.filter(q => q.live))
@@ -426,6 +454,7 @@ export class MarketService {
 
   stop() {
     this.closed = true
+    this.minutes.sync(false, this.state.quotes)
     clearTimeout(this.timer)
     clearInterval(this.liveTimer)
     this.liveTimer = undefined

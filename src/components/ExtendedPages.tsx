@@ -21,6 +21,8 @@ import {
 import { appName, processTip, resourceHotspots } from '../shared/telemetry'
 import { RefreshCountdown, type Dispatch } from './StudioPages'
 import { PortfolioView } from './PortfolioView'
+import { MinuteCandles } from './MinuteCandles'
+import type { MinuteView } from '../shared/minuteBars'
 import { DailyCandles } from './DailyCandles'
 import type { DailyBar } from '../shared/dailyBars'
 import { MacroView } from './MacroView'
@@ -125,6 +127,7 @@ function trendTone(val: number | undefined, redUp: boolean) {
 function MarketSpotlight({
   quote,
   bars,
+  minutes,
   alerts,
   redUp,
   send,
@@ -132,11 +135,31 @@ function MarketSpotlight({
 }: {
   quote: MarketQuote
   bars?: DailyBar[]
+  minutes?: MinuteView
   alerts: MarketAlert[]
   redUp: boolean
   send: Dispatch
   onClose: () => void
 }) {
+  const [minute, setMinute] = useState(false)
+  const detail = useRef<HTMLElement>(null)
+  const revealChart = useCallback(() => {
+    const el = detail.current
+    const page = el?.closest('.market-page')
+    if (!el || !page) return
+    const bounds = page.getBoundingClientRect()
+    const chart = el.getBoundingClientRect()
+    if (chart.top < bounds.top || chart.bottom > bounds.bottom) {
+      page.scrollBy({ top: chart.top - bounds.top - 10, behavior: prefersReducedMotion() ? 'instant' : 'smooth' })
+    }
+  }, [])
+  useEffect(() => {
+    if (!minute) return
+    const watch = (enabled: boolean) => void send({ type: 'marketMinutes', assetId: quote.id, enabled })
+    watch(true)
+    const frame = requestAnimationFrame(revealChart)
+    return () => { cancelAnimationFrame(frame); watch(false) }
+  }, [minute, quote.id, send, revealChart])
   const [alertDir, setAlertDir] = useState<'above' | 'below'>('above')
   const [alertPrice, setAlertPrice] = useState('')
   useEffect(() => {
@@ -146,6 +169,10 @@ function MarketSpotlight({
   const amp = quote.high && quote.low && quote.prevClose ? ((quote.high - quote.low) / quote.prevClose) * 100 : undefined
 
   return <motion.section
+    ref={detail}
+    onAnimationComplete={target => {
+      if (typeof target === 'object' && 'height' in target && target.height === 'auto') revealChart()
+    }}
     className={'mkt-spotlight ' + tone}
     initial={{ opacity: 0, height: 0, marginBottom: 0 }}
     animate={{ opacity: 1, height: 'auto', marginBottom: 12 }}
@@ -157,6 +184,10 @@ function MarketSpotlight({
         <span className="mkt-tag">{quote.tag}</span>
         <strong>{quote.name}</strong>
         <small>{quote.symbol} · {quote.sub}</small>
+        <div className="mkt-period" role="group" aria-label="K 线周期">
+          <button aria-pressed={!minute} onClick={() => setMinute(false)}>日 K</button>
+          <button aria-pressed={minute} onClick={() => setMinute(true)}>1 分钟</button>
+        </div>
       </div>
       <div className="mkt-spot-readout">
         <b>{fmtPrice(quote.price, quote.decimals)}</b>
@@ -165,7 +196,8 @@ function MarketSpotlight({
         <button className="icon-btn" aria-label="收起详情" onClick={onClose}><X size={14} /></button>
       </div>
     </div>
-    <DailyCandles bars={bars} redUp={redUp} decimals={quote.decimals} />
+    {minute ? <MinuteCandles quote={quote} view={minutes} redUp={redUp} retry={() => void send({ type: 'marketMinutes', assetId: quote.id, enabled: true })} />
+      : <DailyCandles bars={bars} redUp={redUp} decimals={quote.decimals} />}
     <div className="mkt-spot-stats">
       <span>昨收 <b>{fmtPrice(quote.prevClose, quote.decimals)}</b></span>
       <span>开盘 <b>{fmtPrice(quote.open, quote.decimals)}</b></span>
@@ -476,6 +508,7 @@ export const MarketPage = memo(function MarketPage({ studio: s, send, notify }: 
           key={selected.id}
           quote={selected}
           bars={m.daily?.[selected.id]}
+          minutes={m.minutes}
           alerts={(m.alerts ?? []).filter(a => a.assetId === selected.id)}
           redUp={redUp}
           send={send}
@@ -500,7 +533,7 @@ export const MarketPage = memo(function MarketPage({ studio: s, send, notify }: 
     </div>
 
     <div className="page-foot">
-      <span>点击行情卡片查看逐日开高低收 · 数据源 {m.sourceLabel || '双通道实时行情'}</span>
+      <span>点击行情卡片查看日 K / 1 分钟 K · 数据源 {m.sourceLabel || '双通道实时行情'}</span>
       <span>{liveSummary ? <span className="mkt-live-foot"><i className="mkt-live-dot" aria-hidden="true" />{liveSummary}</span> : m.quotes.some(q => q.live && q.error) ? '按秒报价重连中' : m.busy ? '正在刷新行情…' : <RefreshCountdown next={m.next} />}</span>
     </div>
         </div>}

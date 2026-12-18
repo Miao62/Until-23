@@ -219,6 +219,9 @@ export class Workbench {
       case 'codexAutoRestart': this.codexAccounts.setAutoRestart(c.enabled); break
       case 'usageRefresh': await this.usage.refresh(); break
       case 'marketRefresh': await this.market.refresh(); break
+      case 'marketMinutes':
+        if (!c.enabled || this.tab === 'market') this.market.watchMinutes(c.assetId, c.enabled)
+        break
       case 'readCpuTemperature': this.telemetry.requestTemperature(); break
       case 'macroRefresh': await this.macro.refresh(); break
       case 'fedRefresh': await this.fed.refresh(); break

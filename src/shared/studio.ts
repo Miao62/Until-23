@@ -1,4 +1,5 @@
 import { defaultLocation } from './astroLocation'
+import { sinaTickTime } from './minuteBars'
 import { appendLiveSparkPoint } from './marketHours'
 import { GEMINI_LOGO_SVG, CLAUDE_LOGO_SVG, CHATGPT_LOGO_SVG } from './brands'
 import type { MacroState } from './macro'
@@ -64,6 +65,7 @@ export interface MarketQuote {
   source?: 'yahoo' | 'sina' | 'kraken' | 'binance'
   live?: boolean
   streaming?: boolean
+  tickAt?: number
   points: number[]
   times: number[]
   at?: number
@@ -81,6 +83,7 @@ export interface MarketAlert {
 
 export interface MarketState {
   quotes: MarketQuote[]
+  minutes?: import('./minuteBars').MinuteView
   daily?: Partial<Record<MarketAssetId, import('./dailyBars').DailyBar[]>>
   alerts: MarketAlert[]
   busy: boolean
@@ -362,6 +365,7 @@ export type Command =
   | { type: 'searchOpen'; path: string; reveal?: boolean }
   | { type: 'clipCopy' | 'clipPin' | 'clipRemove'; id: string }
   | { type: 'clipNote'; text: string }
+  | { type: 'marketMinutes'; assetId: MarketAssetId; enabled: boolean }
   | { type: 'marketAlertAdd'; assetId: MarketAssetId; direction: 'above' | 'below'; target: number }
   | { type: 'marketAlertRemove'; id: string }
   | { type: 'portfolioUpsert'; id?: string; symbol: string; name?: string; shares: number; cost: number; note?: string }
@@ -504,7 +508,7 @@ export function parseSinaLines(text: string, prevMap: Map<string, MarketQuote>):
     out.set(asset.id, {
       id: asset.id, symbol: asset.symbol, name: asset.name, sub: asset.sub, group: asset.group,
       tag: asset.tag, decimals: asset.decimals, price, prevClose, open, high, low, change, changePct,
-      currency: asset.currency, source: 'sina', points, times, at: now
+      currency: asset.currency, source: 'sina', points, times, at: now, tickAt: sinaTickTime(asset.sina, parts)
     })
   }
   return out
