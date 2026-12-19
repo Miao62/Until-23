@@ -5,6 +5,7 @@ import { DAY, cities, civilDate, startOfDate, validLocation, type AstroLocation 
 import { aboveIntervals, moonHeight, moonView, nightSky, phaseEvent, solarDay, sunHeight } from '../shared/astronomy'
 import { almanac, planetNight } from '../shared/skyAlmanac'
 import { LunarBackdrop, LunarDial, SolarArc } from './SkyInstruments'
+import { CityWeather } from './CityWeather'
 import type { Dispatch } from './StudioPages'
 import './sky.css'
 
@@ -86,7 +87,7 @@ function cutoffInDay(start: number, end: number, deadline: string) {
 function Metric({ label, value }: { label: string; value: string }) {
   return <div><dt>{label}</dt><dd>{value}</dd></div>
 }
-export const SkyView = memo(function SkyView({ loc, deadline, send }: { loc: AstroLocation; deadline: string; send: Dispatch }) {
+export const SkyView = memo(function SkyView({ loc, weatherEnabled, deadline, send }: { loc: AstroLocation; weatherEnabled: boolean; deadline: string; send: Dispatch }) {
   const [now, setNow] = useState(Date.now), [preview, setPreview] = useState<number | null>(null)
   const [morph, setMorph] = useState(false)
   const [editing, setEditing] = useState(false), [filter, setFilter] = useState('全部')
@@ -178,6 +179,12 @@ export const SkyView = memo(function SkyView({ loc, deadline, send }: { loc: Ast
         <dl className="sky-nodes">{nodes.map(([label, value]) => <Metric key={label} label={label} value={value} />)}</dl>
       </section>
     </div>
+    {weatherEnabled
+      ? <CityWeather key={[loc.lat,loc.lon,loc.zone].join('/')} loc={loc} send={send} />
+      : <section className="sky-panel wx wx-disabled" aria-label="城市天气">
+        <div><strong>城市天气</strong><p>开启后，向 Open-Meteo 发送观测地的经纬度（保留两位小数）和时区，获取体感温度、五日预报与空气质量。</p></div>
+        <button className="subtle" onClick={() => void send({type:'config', patch:{weatherEnabled:true}})}>开启天气</button>
+      </section>}
     <section className="sky-panel"><header className="sky-heading"><h2><Telescope />今晚夜空</h2><span>暗夜评分 <b>{night.score} / 100</b></span></header><p className="sky-night-note">{note}</p>
       <div className="sky-planets">{planets.map(p => <div key={p.name}><strong>{p.name}</strong><span>{p.status}</span><small>{p.delta >= 0 ? '东' : '西'}距 {p.elongation.toFixed(0)}°</small><small>{p.window && p.status !== '近日不可见' ? p.window.map(nightClock).join('–') : '—'}</small>
         {p.bestAt !== undefined && <small>{nightClock(p.bestAt)} 望{p.direction}</small>}</div>)}</div>

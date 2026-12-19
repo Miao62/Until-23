@@ -21,6 +21,28 @@ internal static class ProcessManager {
     static readonly int Session = Process.GetCurrentProcess().SessionId;
     static readonly int Self = Process.GetCurrentProcess().Id;
     static readonly JavaScriptSerializer Json = new JavaScriptSerializer { MaxJsonLength = 8388608 };
+    [DllImport("kernel32.dll")]
+    static extern bool GetSystemTimes(out ulong idle, out ulong kernel, out ulong user);
+    [StructLayout(LayoutKind.Sequential)]
+    struct MemoryStatus {
+        public uint length, load;
+        public ulong total, free, page, pageFree, virtualSize, virtualFree, extended;
+    }
+    [DllImport("kernel32.dll")]
+    static extern bool GlobalMemoryStatusEx(ref MemoryStatus value);
+    static ulong lastTotal, lastIdle;
+    static double? CpuPercent() {
+        ulong idle, kernel, user;
+        if (!GetSystemTimes(out idle, out kernel, out user)) return null;
+        // System kernel time already includes idle time.
+        ulong total = kernel + user;
+        double? value = null;
+        if (lastTotal != 0 && total > lastTotal && idle >= lastIdle)
+            value = Math.Round(Math.Max(0, 100.0 - (idle - lastIdle) * 100.0 / (total - lastTotal)), 1);
+        lastTotal = total;
+        lastIdle = idle;
+        return value;
+    }
     [DllImport("kernel32.dll", SetLastError = true)]
     static extern SafeProcessHandle OpenProcess(uint access, bool inherit, int pid);
     [DllImport("kernel32.dll")]
@@ -50,15 +72,17 @@ internal static class ProcessManager {
         int len = text.Capacity;
         return QueryFullProcessImageName(h, 0, text, ref len) ? text.ToString() : "";
     }
-    static string Restriction(int pid, string image, SafeProcessHandle h) {
-        int session;
+    static string Restriction(int pid, string image, SafeProcessHandle h, int session = -1) {
         bool critical;
-        if (pid <= 4 || pid == Self || !ProcessIdToSessionId(pid, out session) || session == 0 || session != Session) return "system";
+        if (pid <= 4 || pid == Self || (session < 0 && !ProcessIdToSessionId(pid, out session)) || session == 0 || session != Session) return "system";
         if (image.Length == 0 || h.IsInvalid) return "access";
         if (Protected.Contains(Path.GetFileName(image))) return "protected";
         if (!IsProcessCritical(h, out critical) || critical) return "system";
         return "";
     }
+    // Only reuse names for the same creation time, for one snapshot. The
+    // separate End command always rechecks image, session and critical flag.
+    static Dictionary<int, Tuple<long,string>> images = new Dictionary<int, Tuple<long,string>>();
     static void Snapshot() {
         var visible = new HashSet<int>();
         EnumWindows(delegate(IntPtr w, IntPtr unused) {
@@ -69,28 +93,39 @@ internal static class ProcessManager {
             return true;
         }, IntPtr.Zero);
         var rows = new List<object>();
+        var nextImages = new Dictionary<int, Tuple<long,string>>(images.Count);
         var tick = Stopwatch.GetTimestamp() * 1000.0 / Stopwatch.Frequency;
-        foreach (var p in Process.GetProcesses()) using (p) {
+        foreach (var p in ProcessSnapshot.Read()) {
             try {
                 int pid = p.Id;
                 if (pid == Self) continue;
-                string name = p.ProcessName;
+                string name = p.Name;
                 long created = 0, exited, kernel, user;
                 double? cpuMs = null;
                 using (var h = OpenProcess(Query, false, pid)) {
-                    string image = h.IsInvalid ? "" : Image(h);
-                    if (image.Length > 0) name = Path.GetFileName(image);
                     if (!h.IsInvalid && GetProcessTimes(h, out created, out exited, out kernel, out user))
                         cpuMs = (kernel + user) / 10000.0;
-                    string reason = Restriction(pid, image, h);
+                    Tuple<long,string> cached;
+                    string image = h.IsInvalid ? "" :
+                        created > 0 && images.TryGetValue(pid, out cached) && cached.Item1 == created ? cached.Item2 : Image(h);
+                    if (image.Length > 0) {
+                        name = Path.GetFileName(image);
+                        if (created > 0) nextImages[pid] = Tuple.Create(created, image);
+                    }
+                    string reason = Restriction(pid, image, h, p.Session);
                     if (created <= 0 && reason == "") reason = "access";
                     string kind = reason == "system" || reason == "access" ? "system" : visible.Contains(pid) ? "app" : "background";
                     rows.Add(new { pid, name, image, kind, reason, started = created.ToString(CultureInfo.InvariantCulture),
-                        cpuMs, memMb = Math.Round(p.WorkingSet64 / 1048576.0, 1), threads = p.Threads.Count });
+                        cpuMs, memMb = Math.Round(p.WorkingSet / 1048576.0, 1), threads = p.ThreadCount });
                 }
             } catch (InvalidOperationException) { } catch (System.ComponentModel.Win32Exception) { }
         }
-        Console.WriteLine(Json.Serialize(new { tick, cores = Environment.ProcessorCount, rows }));
+        images = nextImages;
+        var mem = new MemoryStatus { length = (uint)Marshal.SizeOf(typeof(MemoryStatus)) };
+        double? memory = null;
+        if (GlobalMemoryStatusEx(ref mem) && mem.total > 0)
+            memory = Math.Round(100.0 * (mem.total - mem.free) / mem.total, 1);
+        Console.WriteLine(Json.Serialize(new { tick, cores = Environment.ProcessorCount, rows, cpu = CpuPercent(), memory }));
     }
     // Pin the exact process before checking identity. Never reopen by PID after checking.
     static string End(int pid, long expected) {
@@ -110,6 +145,12 @@ internal static class ProcessManager {
         Console.OutputEncoding = new UTF8Encoding(false);
         try {
             if (args.Length == 1 && args[0] == "list") { Snapshot(); return 0; }
+            // This pipe only accepts read requests. Termination still uses a separate,
+            // confirmed one-shot command and revalidates the target on its own handle.
+            if (args.Length == 1 && args[0] == "serve") {
+                while (Console.ReadLine() == "list") Snapshot();
+                return 0;
+            }
             int pid; long stamp;
             if (args.Length == 3 && args[0] == "end" && Int32.TryParse(args[1], out pid) && Int64.TryParse(args[2], out stamp)) {
                 Console.WriteLine(End(pid, stamp)); return 0;

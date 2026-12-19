@@ -1,5 +1,7 @@
-import { useEffect, useRef, useState } from 'react'
-import { MINUTE, minuteStart, missingMinutes, type MinuteBar, type MinuteView } from '../shared/minuteBars'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { ArrowRightToLine, Minus, Plus } from 'lucide-react'
+import { MINUTE, MINUTE_LIMIT, minuteStart, missingMinutes, type MinuteBar, type MinuteView } from '../shared/minuteBars'
+import { atEnd, minuteRange, zoomWindow, ZOOM_LEVELS, type MinuteWindow } from '../shared/minuteViewport'
 import type { MarketQuote } from '../shared/studio'
 import './minuteCandles.css'
 
@@ -10,111 +12,176 @@ function clock(time: number, date = false) {
   return (date ? pad(d.getMonth()+1) + '/' + pad(d.getDate()) + ' ' : '') + pad(d.getHours()) + ':' + pad(d.getMinutes())
 }
 
-// Use one horizontal slot per reported candle, including across session
-// boundaries. The divider and labels still expose actual time jumps.
-function layout(bars: MinuteBar[], count: number) {
-  const points: {bar: MinuteBar; x: number; gap: number}[] = []
-  let slot = count - 3
-  for (let i = bars.length - 1; i >= 0 && slot >= 0; i--) {
-    const gap = i ? (bars[i].time - bars[i-1].time) / MINUTE - 1 : 0
-    points.push({ bar: bars[i], x: (slot + 0.5) / count * 100, gap })
-    slot--
+const colors = ['var(--mkt-green)', 'var(--mkt-red)', 'var(--muted)']
+const tone = (b: MinuteBar, redUp: boolean) => b.close === b.open ? 2 : (b.close > b.open) === redUp ? 1 : 0
+const rounded = (n: number) => Math.round(n * 100) / 100
+
+// Batch closed candles by colour. Even a full day costs six SVG paths plus
+// the forming candle. Pointer movement only updates the crosshair and legend.
+function layout(bars: MinuteBar[], id: MarketQuote['id'], redUp: boolean, decimals: number, width: number) {
+  const count = bars.length
+  const slots = Math.max(15, count) + 2
+  const left = slots - count - 2
+  const x = (i: number) => (left + i + .5) / slots * 100
+  const high = Math.max(...bars.map(b => b.high))
+  const low = Math.min(...bars.map(b => b.low))
+  const unit = 10 ** -decimals
+  const step = Math.max(2 * unit, Math.ceil((high - low) / (4 * unit)) * unit)
+  const mid = Math.round((high + low) / (2 * unit)) * unit
+  const y = (v: number) => 50 - (v - mid) / step * 20
+  const wicks = ['', '', ''], bodies = ['', '', '']
+  const wick = Math.min(1200 / width, 820 / slots)
+  const body = Math.max(680 / slots, Math.min(930 / slots, 900 / width))
+  const labels: number[] = []
+  const interval = count <= 30 ? 5 : count <= 60 ? 10 : count <= 90 ? 15 : count <= 180 ? 30 : count <= 720 ? 60 : 120
+  let gaps = '', hasGap = false
+  for (let i = 0; i < count; i++) {
+    const b = bars[i], cx = rounded(x(i) * 10)
+    if (i && b.time - bars[i-1].time > MINUTE) {
+      gaps += 'M' + rounded((x(i) + x(i-1)) * 5) + ' 0v200'
+      hasGap ||= missingMinutes(id, bars[i-1].time, b.time)
+    }
+    if (i === count - 1 || (!i && (x(count-1) - x(i)) * width > 7200) ||
+        (i && b.time / MINUTE % interval === 0 && (x(i) - x(labels.at(-1) ?? 0)) * width > 6800 &&
+          (x(count-1) - x(i)) * width > 7000)) labels.push(i)
+    if (i === count - 1) continue
+    const c = tone(b, redUp)
+    const h = Math.abs(y(b.open) - y(b.close)) * 2
+    wicks[c] += 'M' + cx + ' ' + rounded(y(b.high) * 2) + 'V' + rounded(y(b.low) * 2)
+    bodies[c] += 'M' + cx + ' ' + rounded(Math.min(y(b.open), y(b.close)) * 2 - (h < 1.5 ? .75 : 0)) + 'v' + rounded(Math.max(1.5, h))
   }
-  return points.reverse()
+  return { x, y, step, mid, labels, gaps, hasGap, slots, left, wick, body, wicks, bodies }
 }
 
 function MinutePlot({ bars, redUp, decimals, live, id }: {
   id: MarketQuote['id']; bars: MinuteBar[]; redUp: boolean; decimals: number; live: boolean
 }) {
   const plot = useRef<HTMLDivElement>(null)
+  const drag = useRef<{x: number; end: number; width: number} | null>(null)
   const [width, setWidth] = useState(720)
+  const [view, setView] = useState<MinuteWindow>({count: 90})
   const [hover, setHover] = useState<number>()
+  const {start, end, count, latest} = minuteRange(bars, view)
+  const visible = useMemo(() => bars.slice(start, end), [bars, start, end])
+  const chart = useMemo(() => layout(visible, id, redUp, decimals, width), [visible, id, redUp, decimals, width])
+  const {x,y,slots,mid,step} = chart
+  const last = visible[count-1]
+  const index = hover == null ? -1 : visible.findIndex(b => b.time === hover)
+  const selected = visible[index] ?? last
+  const mark = colors[tone(last, redUp)]
+  const formatter = useMemo(() => new Intl.NumberFormat('en-US', {minimumFractionDigits: decimals, maximumFractionDigits: decimals}), [decimals])
+  const fmt = formatter.format
+  const zoom = useCallback((direction: 1 | -1, anchor?: number) => {
+    setHover(undefined)
+    setView(v => zoomWindow(bars, v, direction, anchor))
+  }, [bars])
+  const follow = () => { setHover(undefined); setView({count: view.count}) }
   useEffect(() => {
     const observer = new ResizeObserver(([entry]) => setWidth(Math.max(1, Math.round(entry.contentRect.width))))
     observer.observe(plot.current!)
     return () => observer.disconnect()
   }, [])
-  const slots = Math.min(96, Math.max(32, Math.floor(width / 8)))
-  const points = layout(bars, slots)
-  const last = points.at(-1)!
-  const index = points.findIndex(p => p.bar.time === hover)
-  const selected = points[index] || last
-  const high = Math.max(...points.map(p => p.bar.high))
-  const low = Math.min(...points.map(p => p.bar.low))
-  const unit = 10 ** -decimals
-  const step = Math.max(2 * unit, Math.ceil((high - low) / (4 * unit)) * unit)
-  const mid = Math.round((high + low) / (2 * unit)) * unit
-  const y = (v: number) => 50 - (v - mid) / step * 20
-  const fmt = (n: number) => n.toLocaleString('en-US', {minimumFractionDigits: decimals, maximumFractionDigits: decimals})
-  const color = (b: MinuteBar) => b.close === b.open ? 'var(--muted)' :
-    (b.close > b.open) === redUp ? 'var(--mkt-red)' : 'var(--mkt-green)'
-  const mark = color(last.bar)
-  const cursor = index >= 0
-  let lastLabel = points[0].x
-  const labels = points.filter((p, i) => {
-    if (i === 0 || i === points.length - 1) return true
-    const interval = slots > 65 ? 15 : 10
-    if (p.bar.time / MINUTE % interval !== 0 || (p.x - lastLabel) * width < 5800 || (last.x - p.x) * width < 6500) return false
-    lastLabel = p.x
-    return true
-  })
-  const hasGap = points.some((p, i) => i > 0 && p.gap > 0 && missingMinutes(id, points[i-1].bar.time, p.bar.time))
+  useEffect(() => {
+    const el = plot.current!
+    let previous = -Infinity
+    function wheel(event: WheelEvent) {
+      if (event.ctrlKey || event.metaKey || !event.deltaY || Math.abs(event.deltaX) > Math.abs(event.deltaY)) return
+      event.preventDefault()
+      if (event.timeStamp - previous < 90) return
+      previous = event.timeStamp
+      const bounds = el.getBoundingClientRect()
+      const anchor = ((event.clientX - bounds.left) / bounds.width * slots - chart.left) / count
+      zoom(event.deltaY < 0 ? 1 : -1, Math.max(0, Math.min(1, anchor)))
+    }
+    el.addEventListener('wheel', wheel, {passive: false})
+    return () => el.removeEventListener('wheel', wheel)
+  }, [zoom, slots, count, chart.left])
+
+  const h = Math.abs(y(last.open) - y(last.close)) * 2
+  const cx = x(count-1) * 10
   return <>
     <div className="daily-legend minute-legend">
-      <time>{clock(selected.bar.time, true)}</time>
-      {([['开',selected.bar.open],['高',selected.bar.high],['低',selected.bar.low],['收',selected.bar.close]] as const)
-        .map(([label, v]) => <span key={label}>{label} <b style={label === '收' ? {color: color(selected.bar)} : undefined}>{fmt(v)}</b></span>)}
-      {hasGap && <span className="minute-gap-hint" title="虚线处缺少部分分钟数据，按实际收到的 K 线排列">部分分钟缺报价</span>}
+      <time>{clock(selected.time, true)}</time>
+      {([['开',selected.open],['高',selected.high],['低',selected.low],['收',selected.close]] as const)
+        .map(([label, v]) => <span key={label}>{label} <b style={label === '收' ? {color: colors[tone(selected, redUp)]} : undefined}>{fmt(v)}</b></span>)}
+      {chart.hasGap && <span className="minute-gap-hint" title="虚线处缺少部分分钟数据，按实际收到的 K 线排列">部分分钟缺报价</span>}
     </div>
     <div className="minute-frame">
-      <div className="minute-plot" ref={plot} role="group" aria-label="1 分钟 K 线，左右方向键逐根查看，按 End 返回最新" tabIndex={0}
-        onPointerMove={e => {
-          const rect = e.currentTarget.getBoundingClientRect()
-          const x = (e.clientX - rect.left) / rect.width * 100
-          const near = points.reduce((a,b) => Math.abs(a.x - x) < Math.abs(b.x - x) ? a : b)
-          setHover(Math.abs(near.x - x) * slots <= 65 ? near.bar.time : undefined)
+      <div className="minute-plot" ref={plot} role="group" tabIndex={0}
+        aria-label="1 分钟 K 线，滚轮或加减键缩放，拖动或左右方向键回看，按 End 返回最新"
+        onPointerDown={e => {
+          if (e.button !== 0 || count === bars.length) return
+          e.currentTarget.setPointerCapture(e.pointerId)
+          drag.current = {x:e.clientX, end, width}
         }}
+        onPointerMove={e => {
+          if (drag.current) {
+            const initial = drag.current
+            const delta = Math.round((initial.x - e.clientX) / initial.width * slots)
+            setView(atEnd(bars, view.count, initial.end + delta))
+            setHover(undefined)
+            return
+          }
+          const rect = e.currentTarget.getBoundingClientRect()
+          const i = Math.floor((e.clientX - rect.left) / rect.width * slots) - chart.left
+          setHover(visible[i]?.time)
+        }}
+        onLostPointerCapture={() => { drag.current = null }}
         onPointerLeave={() => setHover(undefined)} onBlur={() => setHover(undefined)}
         onKeyDown={e => {
-          if (e.key === 'Escape' || e.key === 'End') { e.preventDefault(); setHover(undefined); return }
-          if (!['ArrowRight','ArrowLeft'].includes(e.key)) return
+          if (e.ctrlKey || e.metaKey || e.altKey) return
+          if (e.key === 'Escape' || e.key === 'End') { e.preventDefault(); follow(); return }
+          if (['+', '=', '-'].includes(e.key)) { e.preventDefault(); zoom(e.key === '-' ? -1 : 1); return }
+          if (!['ArrowRight','ArrowLeft','Home'].includes(e.key)) return
           e.preventDefault()
-          const i = (cursor ? index : points.length - 1) + (e.key === 'ArrowRight' ? 1 : -1)
-          setHover(points[Math.max(0, Math.min(points.length - 1, i))].bar.time)
+          const target = e.key === 'Home' ? 0 : (index >= 0 ? start + index : end - 1) + (e.key === 'ArrowRight' ? 1 : -1)
+          const i = Math.max(0, Math.min(bars.length - 1, target))
+          if (i < start || i >= end) setView(atEnd(bars, view.count, i < start ? i + count : i + 1))
+          setHover(bars[i].time)
         }}>
         {[-2,-1,0,1,2].map(n => {
           const v = mid + n * step
           return <div key={n} className="minute-level" style={{top: y(v)+'%'}}>
-            {Math.abs(y(v) - y(last.bar.close)) > 11 && <span>{fmt(v)}</span>}
+            {Math.abs(y(v) - y(last.close)) > 11 && <span>{fmt(v)}</span>}
           </div>
         })}
-        {labels.map((p,i) => <div className="minute-tick" key={p.bar.time} style={{left: p.x+'%'}}>
-          {(i > 0 || (last.x - p.x) * width > 7000) &&
-            <time style={{transform: i === 0 ? 'none' : p === last ? 'translateX(-70%)' : undefined}}>{clock(p.bar.time)}</time>}
+        {chart.labels.map(i => <div className="minute-tick" key={visible[i].time} style={{left: x(i)+'%'}}>
+          <time style={{transform: i === count-1 ? 'translateX(-80%)' : i === 0 ? 'none' : undefined}}>{clock(visible[i].time)}</time>
         </div>)}
-        <svg viewBox="0 0 1000 200" preserveAspectRatio="none" role="img" aria-label={points.length + ' 根 1 分钟 K 线'}>
-          {points.map(({bar, x, gap},i) => {
-            const w = 680 / slots
-            const c = color(bar)
-            const body = Math.abs(y(bar.open) - y(bar.close)) * 2
-            return <g key={bar.time} fill={c} className={bar === last.bar && live ? 'minute-active' : undefined}>
-              {i > 0 && gap > 0 && <line x1={(x + points[i-1].x)*5} x2={(x + points[i-1].x)*5} y1="0" y2="200" stroke="var(--faint)" strokeOpacity=".6" strokeDasharray="2 5" vectorEffect="non-scaling-stroke" />}
-              <rect x={x*10 - 600/width} y={y(bar.high)*2} width={1200/width} height={Math.max(1,y(bar.low)*2 - y(bar.high)*2)} />
-              <rect x={x*10 - w/2} y={Math.min(y(bar.open), y(bar.close))*2 - (body < 1.5 ? .75 : 0)}
-                width={w} height={Math.max(1.5, body)} rx=".65" />
-            </g>
-          })}
+        <svg viewBox="0 0 1000 200" preserveAspectRatio="none" role="img" aria-label={count + ' 根 1 分钟 K 线'}>
+          {chart.gaps && <path d={chart.gaps} stroke="var(--faint)" strokeOpacity=".6" strokeDasharray="2 5" vectorEffect="non-scaling-stroke" />}
+          {colors.map((c,i) => <g key={c} stroke={c} fill="none">
+            <path d={chart.wicks[i]} strokeWidth={chart.wick}/>
+            <path d={chart.bodies[i]} strokeWidth={chart.body}/>
+          </g>)}
+          <g fill={mark} className={latest && live ? 'minute-active' : undefined}>
+            <rect x={cx - chart.wick/2} y={y(last.high)*2} width={chart.wick} height={Math.max(1,y(last.low)*2 - y(last.high)*2)} />
+            <rect x={cx - chart.body/2} y={Math.min(y(last.open), y(last.close))*2 - (h < 1.5 ? .75 : 0)}
+              width={chart.body} height={Math.max(1.5, h)} rx=".5" />
+          </g>
         </svg>
-        <div className="minute-price" style={{ top: y(last.bar.close)+'%', color: mark }}>
-          {live && <i key={last.bar.close} className="minute-trade" style={{left:last.x+'%'}} />}
-          <b style={{backgroundColor: mark}}>{fmt(last.bar.close)}</b>
+        <div className="minute-price" style={{ top: y(last.close)+'%', color: mark }}>
+          {latest && live && <i key={last.close} className="minute-trade" style={{left:x(count-1)+'%'}} />}
+          <b style={{backgroundColor: mark}}>{fmt(last.close)}</b>
         </div>
-        {cursor && <>
-          <div className="minute-cross-x" style={{left:selected.x+'%'}} />
-          <div className="minute-cross-y" style={{top:y(selected.bar.close)+'%'}} />
-          <i className="minute-cross-dot" style={{left:selected.x+'%',top:y(selected.bar.close)+'%'}} />
+        {index >= 0 && <>
+          <div className="minute-cross-x" style={{left:x(index)+'%'}} />
+          <div className="minute-cross-y" style={{top:y(selected.close)+'%'}} />
+          <i className="minute-cross-dot" style={{left:x(index)+'%',top:y(selected.close)+'%'}} />
         </>}
       </div>
+    </div>
+    <div className="minute-tools">
+      <div className="minute-zoom" role="group" aria-label="分钟图缩放">
+        <button aria-label="缩小" title="缩小，查看更多分钟" disabled={count >= bars.length} onClick={() => zoom(-1)}><Minus size={14}/></button>
+        <span>{count} 根</span>
+        <button aria-label="放大" title="放大，查看细节" disabled={count <= ZOOM_LEVELS[0]} onClick={() => zoom(1)}><Plus size={14}/></button>
+        <button aria-pressed={view.count === MINUTE_LIMIT} title="最新一分钟往前 24 小时，仅显示有报价的分钟"
+          onClick={() => { setHover(undefined); setView({count: MINUTE_LIMIT}) }}>1 天</button>
+      </div>
+      <span className="minute-span">{clock(visible[0].time,true)} – {clock(last.time,new Date(visible[0].time).getDate() !== new Date(last.time).getDate())}</span>
+      {!latest ? <button className="minute-follow" onClick={follow}><ArrowRightToLine size={14}/>回到最新</button> :
+        <span className="minute-instructions">滚轮缩放 · 拖动回看</span>}
     </div>
   </>
 }

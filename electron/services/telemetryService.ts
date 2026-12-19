@@ -20,9 +20,8 @@ export class TelemetryService {
     error: ''
   }
   private child: ChildProcessWithoutNullStreams | null = null
-  private stopDelay?: NodeJS.Timeout
+  private overview = false
   private closed = false
-  private oneShot = false
   private buffer = ''
 
   constructor(private toolsDir: string, private changed: () => void) {}
@@ -37,27 +36,24 @@ export class TelemetryService {
     }
   }
 
-  warmup() {
-    if (this.closed || this.child || this.state.current) return
-    this.oneShot = true
-    this.spawnWorker(1200)
+  ingestTotals(cpu: number | null, memory: number) {
+    if (this.closed || !this.state.active || this.overview) return
+    this.state.totals = { cpu: cpu ?? this.state.totals?.cpu ?? null, memory }
+    this.state.revision = (this.state.revision ?? 0) + 1
+    this.changed()
   }
 
-  setActive(active: boolean) {
+  setActive(active: boolean, overview = true) {
     if (this.closed) return
-    clearTimeout(this.stopDelay)
+    const collect = active && overview
+    if (this.state.active === active && this.overview === collect && (!collect || this.child)) return
     this.state.active = active
-    if (active) {
-      this.oneShot = false
-      if (!this.child) this.spawnWorker(1000)
-      this.changed()
-    } else {
-      // Keep running briefly so quick tab hops stay instant, then stop to keep 0% idle CPU
-      this.stopDelay = setTimeout(() => {
-        if (!this.state.active && !this.closed) this.killWorker()
-      }, 12_000)
-      this.changed()
-    }
+    this.overview = collect
+    this.state.revision = (this.state.revision ?? 0) + 1
+    this.state.totals = undefined
+    if (!collect) this.killWorker()
+    else if (!this.child) this.spawnWorker(1000)
+    this.changed()
   }
 
   private spawnWorker(intervalMs: number) {
@@ -75,6 +71,7 @@ export class TelemetryService {
       child.stdin.on('error', () => { /* worker may exit during a tab change */ })
       child.stdout.setEncoding('utf8')
       child.stdout.on('data', (chunk: string) => {
+        if (child !== this.child || !this.overview) return
         this.buffer += chunk
         let idx: number
         while ((idx = this.buffer.indexOf('\n')) >= 0) {
@@ -84,10 +81,6 @@ export class TelemetryService {
           try {
             const sample = JSON.parse(line) as TelemetrySample
             this.ingest(sample)
-            if (this.oneShot && !this.state.active) {
-              this.oneShot = false
-              this.killWorker()
-            }
           } catch { /* ignore partial line */ }
         }
       })
@@ -95,6 +88,7 @@ export class TelemetryService {
         if (this.child === child) this.child = null
       })
       child.on('error', err => {
+        if (child !== this.child) return
         this.state.error = err.message
         if (this.child === child) this.child = null
         this.changed()
@@ -129,7 +123,6 @@ export class TelemetryService {
 
   stop() {
     this.closed = true
-    clearTimeout(this.stopDelay)
     this.killWorker()
   }
 }

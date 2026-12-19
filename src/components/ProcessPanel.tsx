@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
 import {
   ArrowDown, ArrowUp, ChevronsUpDown, CircleAlert, FolderOpen, Layers3,
   LoaderCircle, LockKeyhole, Monitor, Pause, Play, RefreshCw, Search, Shield, Square, X
@@ -13,6 +13,9 @@ const columns = [
   ['name', '进程名称'], ['pid', 'PID'], ['cpu', 'CPU'], ['memMb', '内存'], ['threads', '线程'], ['started', '启动时间']
 ] as const
 const icons = { app: Monitor, background: Layers3, system: Shield }
+const ROW_HEIGHT = 40
+const HEAD_HEIGHT = 38
+const BUFFER_ROWS = 5
 const protectedText = { system: '系统进程', protected: '受保护进程', access: '权限不足', '': '' }
 const errorText = (e: unknown) => String(e instanceof Error ? e.message : e).replace(/^.*?Error: /, '')
 const shortSize = (n: number) => n < 1024 ? n.toFixed(1) + ' MB' : (n / 1024).toFixed(2) + ' GB'
@@ -59,9 +62,9 @@ export const ProcessPanel = memo(function ProcessPanel({ initialQuery, active, n
   const mounted = useRef(false)
   const endingRef = useRef(false)
 
-  const refresh = useCallback(() => {
+  const refresh = useCallback((manual = false) => {
     if (inFlight.current) return inFlight.current
-    setBusy(true)
+    if (manual) setBusy(true)
     const result = window.until.listProcesses().then(rows => {
       if (!mounted.current) return
       setTasks(rows)
@@ -111,7 +114,37 @@ export const ProcessPanel = memo(function ProcessPanel({ initialQuery, active, n
     return n
   }, [tasks])
   const maxMemory = useMemo(() => tasks.reduce((v, p) => Math.max(v, p.memMb), 1), [tasks])
-  useEffect(() => { if (list.current) list.current.scrollTop = 0 }, [sort, desc, group, query])
+  // Render just the viewport plus overscan. Retain the selected row by task identity,
+  // not by position: a CPU sort can reorder the list while a key is held down.
+  const [viewport, setViewport] = useState({ first: 0, count: 16 })
+  const focusNext = useRef(false)
+  const measure = useCallback(() => {
+    const el = list.current
+    if (!el) return
+    const first = Math.max(0, Math.floor(el.scrollTop / ROW_HEIGHT))
+    const count = Math.max(1, Math.ceil((el.clientHeight - HEAD_HEIGHT) / ROW_HEIGHT))
+    setViewport(old => old.first === first && old.count === count ? old : { first, count })
+  }, [])
+  useLayoutEffect(() => {
+    const observer = new ResizeObserver(measure)
+    observer.observe(list.current!)
+    return () => observer.disconnect()
+  }, [measure])
+  useLayoutEffect(() => {
+    if (list.current) list.current.scrollTop = 0
+    measure()
+  }, [sort, desc, group, query, measure])
+  const first = Math.min(viewport.first, Math.max(0, rows.length - viewport.count))
+  const from = Math.max(0, first - BUFFER_ROWS)
+  const to = Math.min(rows.length, first + viewport.count + BUFFER_ROWS + 1)
+  const selectedIndex = current ? rows.indexOf(current) : -1
+  const positions = Array.from({ length: to - from }, (_, i) => i + from)
+  if (selectedIndex >= 0 && (selectedIndex < from || selectedIndex >= to)) positions.push(selectedIndex)
+  useLayoutEffect(() => {
+    if (!focusNext.current) return
+    focusNext.current = false
+    list.current?.querySelector<HTMLButtonElement>('.pm-row[aria-pressed=true]')?.focus({ preventScroll: true })
+  })
 
   const changeQuery = (s: string) => { setQuery(s); setSelected('') }
   function order(key: TaskSort) {
@@ -123,10 +156,13 @@ export const ProcessPanel = memo(function ProcessPanel({ initialQuery, active, n
       e.key === 'Home' ? 0 : e.key === 'End' ? rows.length - 1 : -1
     if (!rows[next]) return
     e.preventDefault()
+    const el = list.current!
+    const top = next * ROW_HEIGHT
+    const bottom = top + ROW_HEIGHT + HEAD_HEIGHT - el.clientHeight
+    el.scrollTop = Math.max(bottom, Math.min(el.scrollTop, top))
+    measure()
+    focusNext.current = true
     setSelected(taskKey(rows[next]))
-    const el = list.current?.querySelectorAll<HTMLButtonElement>('.pm-row')[next]
-    el?.focus({ preventScroll: true })
-    el?.scrollIntoView({ block: 'nearest' })
   }
   async function finish(task: TaskRow) {
     if (task.reason || endingRef.current) return
@@ -171,7 +207,7 @@ export const ProcessPanel = memo(function ProcessPanel({ initialQuery, active, n
         {paused ? <Play size={13}/> : <Pause size={13}/>}{paused ? '继续刷新' : '暂停刷新'}
       </button>
       <button className="subtle pm-refresh" title="刷新进程列表" aria-label="刷新进程列表" disabled={busy || ending}
-        onClick={() => void refresh()}><RefreshCw size={14} className={busy ? 'spin' : ''}/></button>
+        onClick={() => void refresh(true)}><RefreshCw size={14} className={busy ? 'spin' : ''}/></button>
     </div>
     {error && <p className="pm-error" role="status"><CircleAlert size={14}/>{error} {updated && '· 显示上次列表'}</p>}
     <div className="pm-table">
@@ -184,14 +220,17 @@ export const ProcessPanel = memo(function ProcessPanel({ initialQuery, active, n
               onClick={() => order(key)}>{label}<Icon size={12}/></button>
           })}
         </div>
-        {rows.map((p, i) => {
+        <div style={{ height: rows.length * ROW_HEIGHT, position: 'relative' }}>
+        {positions.map(i => {
+          const p = rows[i]
           const key = taskKey(p), active = key === selected
           const lock = protectedText[p.reason]
           const friendly = appName(p.name)
           const extra = friendly.toLowerCase() !== p.name.replace(/\.exe$/i, '').toLowerCase()
           return <button key={key} className="pm-columns pm-row" aria-pressed={active}
+            style={{ position: 'absolute', top: i * ROW_HEIGHT, left: 0 }}
             title={[p.name, 'PID ' + p.pid, labels[p.kind], lock].filter(Boolean).join(' · ')}
-            tabIndex={active || (!current && i === 0) ? 0 : -1} onKeyDown={e => move(e, i)}
+            tabIndex={active || (!current && i === first) ? 0 : -1} onKeyDown={e => move(e, i)}
             onClick={() => setSelected(key)}>
             <span className="pm-app"><TaskIcon kind={p.kind} pid={p.pid} started={p.started} local={p.local}/>
               <b>{p.name}</b>{extra && <small>{friendly}</small>}
@@ -205,6 +244,7 @@ export const ProcessPanel = memo(function ProcessPanel({ initialQuery, active, n
             <span data-col="started">{formatStarted(p.started)}</span>
           </button>
         })}
+        </div>
         {!rows.length && <div className="pm-empty">
           {!updated && !error ? <><LoaderCircle className="spin" size={20}/>正在读取进程…</> :
             error && !tasks.length ? '暂时无法读取进程列表' : <><Search size={20}/>没有匹配的进程

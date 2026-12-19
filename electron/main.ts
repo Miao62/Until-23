@@ -5,6 +5,7 @@ import type { TransferAction } from '../src/shared/transfer'
 import { mkdir } from 'node:fs/promises'
 import phonePage from './phone.html?raw'
 import { Workbench } from './services/workbench'
+import { WeatherService } from './services/weatherService'
 import { previewLocalFile } from './services/filePreview'
 import type { TaskId } from '../src/shared/processes'
 import type { PortInfo } from '../src/shared/studio'
@@ -25,6 +26,11 @@ if (process.platform === 'win32') app.setAppUserModelId(WINDOWS_APP_ID)
 const FULL = { width: 440, height: 600 }, MINI = { width: 226, height: 56 }, STUDIO = { width: 1203, height: 733 }
 let win: BrowserWindow, tray: Tray, store: LocalStore
 let transfer: Transfer
+const weather = new WeatherService(async (url, signal) => {
+  const response = await net.fetch(url, { signal, credentials: 'omit', cache: 'no-store', redirect: 'error' })
+  if (!response.ok) throw Error('天气服务暂不可用')
+  return response.json()
+})
 let stopDrive: (() => void) | undefined
 let mini = false
 let bench: Workbench, prior: Mode = 'studio', quitting = false
@@ -293,7 +299,17 @@ function attachIpc(updateTray: () => void) {
   ipcMain.handle('until:studio', async (e, c: Command) => {
     check(e)
     await bench.command(c)
+    if (c.type === 'config' && c.patch.weatherEnabled === false) weather.stop()
     if (c.type === 'config' && 'aiEnabled' in c.patch) updateTray()
+  })
+  ipcMain.handle('until:weather', (e, force: boolean) => {
+    check(e)
+    if (bench.tab !== 'sky' || mini || quitting || bench.prefs.config.weatherEnabled !== true) throw Error('请在天象页开启天气')
+    return weather.read(bench.prefs.config.astroLocation, force === true)
+  })
+  ipcMain.handle('until:weather-source', e => {
+    check(e)
+    return shell.openExternal('https://open-meteo.com/en/docs/air-quality-api')
   })
   ipcMain.handle('until:read', e => { check(e); return snapshot() })
   ipcMain.handle('until:act', (e, action: Action) => {
@@ -338,6 +354,10 @@ function attachIpc(updateTray: () => void) {
   ipcMain.handle('until:ports', e => { checkSystem(e); return bench.processes.ports() })
   ipcMain.handle('until:port-release', (e, port: PortInfo) => { checkSystem(e); return bench.processes.release(port) })
   ipcMain.handle('until:process-list', e => { checkSystem(e); return bench.processes.list() })
+  ipcMain.on('until:system-view', (e, view) => {
+    if (quitting || win.isDestroyed() || !trusted(e)) return
+    if (view === 'off' || view === 'processes' || view === 'overview') bench.setSystemView(view)
+  })
   const icons = new Map<string, Promise<string>>()
   ipcMain.handle('until:process-icon', (e, id: TaskId) => {
     checkSystem(e)
@@ -436,12 +456,13 @@ async function start() {
     if (!quitting && bench.prefs.config.tray) { event.preventDefault(); win.hide() }
     else if (!quitting) app.quit()
   })
-  win.webContents.on('render-process-gone', () => transfer?.stop())
+  win.webContents.on('render-process-gone', () => { transfer?.stop(); bench.setSystemView('off') })
   const resumeView = () => { wake(); bench.setVisible(true); broadcast(true) }
   win.on('show', resumeView)
   win.on('restore', resumeView)
-  win.on('hide', () => bench.setVisible(false))
-  win.on('minimize', () => bench.setVisible(false))
+  win.on('hide', () => { weather.stop(); bench.setVisible(false) })
+  win.on('minimize', () => { weather.stop(); bench.setVisible(false) })
+  app.once('before-quit', () => weather.stop())
   const icon = process.platform === 'darwin' ? nativeImage.createFromPath(resources('trayTemplate.png'))
     : process.platform === 'win32' ? resources('icon.ico') : nativeImage.createFromPath(resources('icon.png')).resize({ width: 24 })
   tray = new Tray(icon)

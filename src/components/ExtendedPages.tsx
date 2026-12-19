@@ -57,7 +57,7 @@ const Sparkline = memo(function Sparkline({
   const uid = useId().replaceAll(':', '')
   const w = 220, h = height, pad = 3
   const all = secondary ? [...points, ...secondary] : points
-  if (all.length < 2) {
+  if (points.length < 2) {
     return <div className="chart-skeleton" aria-hidden="true">
       <svg viewBox={`0 0 ${w} ${h}`} className="spark-svg" preserveAspectRatio="none">
         <path
@@ -141,7 +141,7 @@ function MarketSpotlight({
   send: Dispatch
   onClose: () => void
 }) {
-  const [minute, setMinute] = useState(false)
+  const [minute, setMinute] = useState(true)
   const detail = useRef<HTMLElement>(null)
   const revealChart = useCallback(() => {
     const el = detail.current
@@ -185,8 +185,8 @@ function MarketSpotlight({
         <strong>{quote.name}</strong>
         <small>{quote.symbol} · {quote.sub}</small>
         <div className="mkt-period" role="group" aria-label="K 线周期">
-          <button aria-pressed={!minute} onClick={() => setMinute(false)}>日 K</button>
           <button aria-pressed={minute} onClick={() => setMinute(true)}>1 分钟</button>
+          <button aria-pressed={!minute} onClick={() => setMinute(false)}>日 K</button>
         </div>
       </div>
       <div className="mkt-spot-readout">
@@ -333,7 +333,7 @@ const MarketCard = memo(function MarketCard({
     <header>
       <div className="mkt-title">
         <strong>{q.name}</strong>
-        <small>{q.symbol} · 日 K</small>
+        <small>{q.symbol} · 日 K 缩略图</small>
       </div>
       <div className="mkt-head-right">
         {hasAlert && <BellRing size={11} className="mkt-bell-on" aria-label="已设价格预警" />}
@@ -533,7 +533,7 @@ export const MarketPage = memo(function MarketPage({ studio: s, send, notify }: 
     </div>
 
     <div className="page-foot">
-      <span>点击行情卡片查看日 K / 1 分钟 K · 数据源 {m.sourceLabel || '双通道实时行情'}</span>
+      <span>点击卡片查看 1 分钟 K 线，可切换日 K · 数据源 {m.sourceLabel || '双通道实时行情'}</span>
       <span>{liveSummary ? <span className="mkt-live-foot"><i className="mkt-live-dot" aria-hidden="true" />{liveSummary}</span> : m.quotes.some(q => q.live && q.error) ? '按秒报价重连中' : m.busy ? '正在刷新行情…' : <RefreshCountdown next={m.next} />}</span>
     </div>
         </div>}
@@ -595,6 +595,11 @@ export const SystemPage = memo(function SystemPage({ telemetry: tel, openingEnab
   const cur = tel.current
   const hist = tel.history
   const [manager, setManager] = useState<string | null>(null)
+  const isList = manager !== null
+  useEffect(() => {
+    window.until.systemView(isList ? 'processes' : 'overview')
+  }, [isList])
+  useEffect(() => () => window.until.systemView('off'), [])
   const [rightTab, setRightTab] = useState<'proc' | 'ports'>('proc')
   const [ports, setPorts] = useState<PortInfo[]>([])
   const [portBusy, setPortBusy] = useState(false)
@@ -669,11 +674,11 @@ export const SystemPage = memo(function SystemPage({ telemetry: tel, openingEnab
           </button>
         </div>
       </div>
-      {manager !== null && cur ? <div className="pm-totals">
-        <span>CPU <b>{cur.cpu.percent.toFixed(1)}%</b></span>
-        <span>内存 <b>{cur.memory.percent.toFixed(1)}%</b></span>
+      {manager !== null ? <div className="pm-totals">
+        <span>CPU <b>{tel.totals?.cpu != null ? tel.totals.cpu.toFixed(1)+'%' : '—'}</b></span>
+        <span>内存 <b>{tel.totals ? tel.totals.memory.toFixed(1)+'%' : '—'}</b></span>
       </div> : <div className="sys-badge">
-        <i className={'signal ' + (cur ? 'ok breathe' : 'quiet')} />
+        <i className={'signal ' + (cur ? 'ok' : 'quiet')} />
         <span>{cur ? `已运行 ${fmtUptime(cur.uptimeSec)} · ${cur.cpu.processes} 进程` : '正在初始化采样…'}</span>
       </div>}
     </div>
@@ -821,7 +826,7 @@ export const SystemPage = memo(function SystemPage({ telemetry: tel, openingEnab
   // IPC clones each full snapshot, including when only another page changes.
   const last = previous.telemetry, current = next.telemetry
   return previous.openingEnabled === next.openingEnabled && previous.notify === next.notify &&
-    last.error === current.error && (last === current ||
+    last.active === current.active && last.error === current.error && (last === current ||
       (current.revision !== undefined && last.revision === current.revision))
 })
 

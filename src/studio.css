@@ -3314,6 +3314,12 @@
 }
 .system-page{container:system-content / inline-size;scrollbar-gutter:stable}
 .sys-viewport.is-sys-intro .system-page{overflow-y:hidden;opacity:0}
+/* Keep the telemetry screen idle between samples. Even a tiny animated
+   clock arc can otherwise keep the window compositor awake at 60 Hz. */
+.stage-layout[data-tab="system"] .companion .dial-progress,
+.stage-layout[data-tab="system"] .companion-strip-bar i,
+.system-page .meter i,.system-page .hog-meter i{transition:none}
+.system-page .chart-skeleton:after{animation:none}
 .sys-intro-layer{display:contents}
 .sys-intro-veil,.sys-intro-skip{position:absolute;inset:0}
 .sys-intro-veil{

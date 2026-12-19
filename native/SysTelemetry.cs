@@ -105,8 +105,9 @@ namespace SysTelemetry {
         // Read all instances together. Keep one baseline for rate calculation;
         // new or vanished engines never require per-instance handles.
         sealed class ProcessGpuSampler {
-            static readonly PerformanceCounterCategory Engines = new PerformanceCounterCategory("GPU Engine");
-            static readonly PerformanceCounterCategory Memory = new PerformanceCounterCategory("GPU Process Memory");
+            CounterQuery gpu;
+            volatile bool ready;
+            PerformanceCounterCategory Engines, Memory;
             InstanceDataCollection previous;
             public readonly Dictionary<int, GpuUsage> Usage = new Dictionary<int, GpuUsage>();
             public DateTime SampleTime;
@@ -132,12 +133,51 @@ namespace SysTelemetry {
                 return usage;
             }
 
-            public void Prime() { previous = Read(Engines, "Utilization Percentage"); }
+            // Wildcard GPU counters can take over a second to initialize.
+            // Let CPU, RAM and disk appear without waiting for process VRAM.
+            public void Start() {
+                var thread = new Thread(delegate() {
+                    try {
+                        gpu = new CounterQuery(@"\GPU Engine(*)\Utilization Percentage", @"\GPU Process Memory(*)\Dedicated Usage");
+                        if (!gpu.Ready) PrimeManaged();
+                        ready = true;
+                    } catch { /* GPU process counters are optional on older drivers. */ }
+                });
+                thread.IsBackground = true;
+                thread.Start();
+            }
+
+            void PrimeManaged() {
+                Engines = new PerformanceCounterCategory("GPU Engine");
+                Memory = new PerformanceCounterCategory("GPU Process Memory");
+                previous = Read(Engines, "Utilization Percentage");
+            }
+
+            public void Close() { if (ready) gpu.Dispose(); }
 
             public void Refresh(string smi) {
+                if (!ready) return;
                 Usage.Clear();
                 SampleTime = DateTime.UtcNow;
                 Total3D = 0;
+                if (gpu.Ready) {
+                    bool collected = gpu.Collect();
+                    HasEngines = collected && gpu.Each(0, delegate(string instance, double percent) {
+                        int pid = PidOf(instance);
+                        if (pid <= 4) return;
+                        ForPid(pid).Engine += percent;
+                        if (instance.IndexOf("engtype_3D", StringComparison.OrdinalIgnoreCase) >= 0) Total3D += percent;
+                    });
+                    HasMemory = collected && gpu.Each(1, delegate(string instance, double bytes) {
+                        int pid = PidOf(instance);
+                        if (pid > 4) ForPid(pid).Bytes += bytes;
+                    });
+                    if (HasEngines && HasMemory) return;
+                    gpu.Dispose();
+                    Usage.Clear();
+                    Total3D = 0;
+                    PrimeManaged();
+                }
                 var current = Read(Engines, "Utilization Percentage");
                 HasEngines = current != null && previous != null;
                 if (HasEngines) {
@@ -170,7 +210,9 @@ namespace SysTelemetry {
                         if (pid > 4 && item.RawValue > 0) ForPid(pid).Bytes += item.RawValue;
                     }
                 }
-                // WDDM can return N/A. Only merge numeric CUDA readings.
+                // WDDM already reports dedicated usage across graphics and compute.
+                // Keep the CUDA subprocess only for drivers without memory counters.
+                if (HasMemory && memory.Count > 0) return;
                 string csv = SmiOutput(smi, "--query-compute-apps=pid,used_gpu_memory");
                 if (string.IsNullOrEmpty(csv)) return;
                 var cuda = new Dictionary<int, double>();
@@ -321,11 +363,17 @@ namespace SysTelemetry {
             };
         }
 
+        static NetworkInterface[] interfaces;
+        static DateTime refreshInterfaces;
         static void ReadNetworkTotals(out long rx, out long tx, out string activeName, out long linkMbps) {
             rx = 0; tx = 0; activeName = "Ethernet"; linkMbps = 0;
             long bestTraffic = -1;
             try {
-                foreach (var ni in NetworkInterface.GetAllNetworkInterfaces()) {
+                if (interfaces == null || DateTime.UtcNow >= refreshInterfaces) {
+                    interfaces = NetworkInterface.GetAllNetworkInterfaces();
+                    refreshInterfaces = DateTime.UtcNow.AddSeconds(10);
+                }
+                foreach (var ni in interfaces) {
                     if (ni.OperationalStatus != OperationalStatus.Up) continue;
                     if (ni.NetworkInterfaceType == NetworkInterfaceType.Loopback || ni.NetworkInterfaceType == NetworkInterfaceType.Tunnel) continue;
                     var desc = (ni.Description ?? "").ToLowerInvariant();
@@ -341,7 +389,7 @@ namespace SysTelemetry {
                         linkMbps = ni.Speed > 0 ? ni.Speed / 1000000L : 0;
                     }
                 }
-            } catch { }
+            } catch { interfaces = null; }
         }
 
         static List<Dictionary<string, object>> ReadDrives() {
@@ -524,19 +572,23 @@ namespace SysTelemetry {
             int baseMhz = GetBaseClockMhz();
             int logicalCores = Environment.ProcessorCount;
             string nvidiaSmi = FindNvidiaSmi();
+            var nvidia = new NvidiaMetrics();
 
             string fallbackGpuName;
             double fallbackGpuVramMb;
             DetectFallbackGpuInfo(out fallbackGpuName, out fallbackGpuVramMb);
             var processGpu = new ProcessGpuSampler();
             double processVramTotalMb = DedicatedCapacityMb();
-            processGpu.Prime();
 
-            var cpuCounter = SafeCounter("Processor", "% Processor Time", "_Total");
-            var cpuPerfCounter = SafeCounter("Processor Information", "% Processor Performance", "_Total");
-            var diskReadCounter = SafeCounter("PhysicalDisk", "Disk Read Bytes/sec", "_Total");
-            var diskWriteCounter = SafeCounter("PhysicalDisk", "Disk Write Bytes/sec", "_Total");
-            var diskBusyCounter = SafeCounter("PhysicalDisk", "% Disk Time", "_Total");
+            var totals = new CounterQuery(@"\Processor(_Total)\% Processor Time",
+                @"\Processor Information(_Total)\% Processor Performance", @"\PhysicalDisk(_Total)\Disk Read Bytes/sec",
+                @"\PhysicalDisk(_Total)\Disk Write Bytes/sec", @"\PhysicalDisk(_Total)\% Disk Time");
+            var cpuCounter = totals.Ready ? null : SafeCounter("Processor", "% Processor Time", "_Total");
+            var cpuPerfCounter = totals.Ready ? null : SafeCounter("Processor Information", "% Processor Performance", "_Total");
+            var diskReadCounter = totals.Ready ? null : SafeCounter("PhysicalDisk", "Disk Read Bytes/sec", "_Total");
+            var diskWriteCounter = totals.Ready ? null : SafeCounter("PhysicalDisk", "Disk Write Bytes/sec", "_Total");
+            var diskBusyCounter = totals.Ready ? null : SafeCounter("PhysicalDisk", "% Disk Time", "_Total");
+            processGpu.Start();
 
             long prevRx, prevTx, linkMbps;
             string netName;
@@ -546,9 +598,9 @@ namespace SysTelemetry {
             var prevProcCpu = new Dictionary<int, double>();
             var processClock = Stopwatch.StartNew();
             try {
-                foreach (var p in Process.GetProcesses()) {
-                    try { if (p.Id > 4) prevProcCpu[p.Id] = p.TotalProcessorTime.TotalSeconds; } catch { }
-                    finally { p.Dispose(); }
+                foreach (var p in ProcessSnapshot.Read()) {
+                    long started; double seconds;
+                    if (p.Id > 4 && p.Times(out started, out seconds)) prevProcCpu[p.Id] = seconds;
                 }
             } catch { }
             long tick = 0;
@@ -561,8 +613,9 @@ namespace SysTelemetry {
                 double elapsedSec = Math.Max(0.2, sw.Elapsed.TotalSeconds);
                 sw.Restart();
 
-                double cpuPct = Math.Max(0, Math.Min(100, Math.Round(SafeNext(cpuCounter), 1)));
-                float perfPct = SafeNext(cpuPerfCounter);
+                totals.Collect();
+                double cpuPct = Math.Max(0, Math.Min(100, Math.Round(totals.Ready ? totals.Read(0) : SafeNext(cpuCounter), 1)));
+                double perfPct = totals.Ready ? totals.Read(1) : SafeNext(cpuPerfCounter);
                 double ghz = baseMhz > 0
                     ? Math.Round((baseMhz * (perfPct > 5 ? perfPct / 100.0 : 1.0)) / 1000.0, 2)
                     : 0;
@@ -573,9 +626,9 @@ namespace SysTelemetry {
                 double ramUsedGb = Math.Round((mem.ullTotalPhys - mem.ullAvailPhys) / 1073741824.0, 1);
                 double ramPct = mem.ullTotalPhys > 0 ? Math.Round((mem.ullTotalPhys - mem.ullAvailPhys) * 100.0 / mem.ullTotalPhys, 1) : 0;
 
-                double diskReadMb = Math.Round(SafeNext(diskReadCounter) / 1048576.0, 2);
-                double diskWriteMb = Math.Round(SafeNext(diskWriteCounter) / 1048576.0, 2);
-                double diskActive = Math.Max(0, Math.Min(100, Math.Round(SafeNext(diskBusyCounter), 1)));
+                double diskReadMb = Math.Round((totals.Ready ? totals.Read(2) : SafeNext(diskReadCounter)) / 1048576.0, 2);
+                double diskWriteMb = Math.Round((totals.Ready ? totals.Read(3) : SafeNext(diskWriteCounter)) / 1048576.0, 2);
+                double diskActive = Math.Max(0, Math.Min(100, Math.Round(totals.Ready ? totals.Read(4) : SafeNext(diskBusyCounter), 1)));
 
                 long curRx, curTx;
                 ReadNetworkTotals(out curRx, out curTx, out netName, out linkMbps);
@@ -586,40 +639,42 @@ namespace SysTelemetry {
 
                 if (tick % 2 == 0) {
                     processGpu.Refresh(nvidiaSmi);
-                    cachedGpu = ReadNvidiaGpu(nvidiaSmi) ?? ReadGenericWindowsGpu(fallbackGpuName, fallbackGpuVramMb, processGpu.Total3D);
+                    cachedGpu = nvidia.Read() ?? ReadNvidiaGpu(nvidiaSmi) ?? ReadGenericWindowsGpu(fallbackGpuName, fallbackGpuVramMb, processGpu.Total3D);
                 }
                 if (tick % 20 == 0) cachedDrives = ReadDrives();
 
                 int procCount = 0, threadCount = 0;
                 var grouped = new Dictionary<string, AppUsage>(StringComparer.OrdinalIgnoreCase);
                 double procElapsed = Math.Max(0.001, processClock.Elapsed.TotalSeconds);
+                long previousStamp = DateTime.UtcNow.AddSeconds(-procElapsed).ToFileTimeUtc();
                 processClock.Restart();
                 try {
-                    var procs = Process.GetProcesses();
-                    procCount = procs.Length;
-                    var nextCpu = new Dictionary<int, double>(procs.Length);
+                    var procs = ProcessSnapshot.Read();
+                    procCount = procs.Count;
+                    var nextCpu = new Dictionary<int, double>(procs.Count);
                     foreach (var p in procs) {
                         try {
-                            try { threadCount += p.Threads.Count; } catch { }
+                            threadCount += p.ThreadCount;
                             int pid = p.Id;
                             if (pid <= 4) continue;
-                            string name = p.ProcessName;
+                            string name = p.Name;
                             AppUsage app;
                             if (!grouped.TryGetValue(name, out app)) grouped[name] = app = new AppUsage { Name = name };
                             app.Count++;
-                            try { app.MemMb += p.WorkingSet64 / 1048576.0; } catch { }
-                            try {
-                                double seconds = p.TotalProcessorTime.TotalSeconds, prior;
+                            app.MemMb += p.WorkingSet / 1048576.0;
+                            long started; double seconds, prior;
+                            if (p.Times(out started, out seconds)) {
                                 nextCpu[pid] = seconds;
-                                if (prevProcCpu.TryGetValue(pid, out prior) && seconds >= prior)
+                                if (prevProcCpu.TryGetValue(pid, out prior) && seconds >= prior &&
+                                    started <= previousStamp)
                                     app.Cpu += 100.0 * (seconds - prior) / (procElapsed * logicalCores);
-                            } catch { }
+                            }
                             GpuUsage usage;
                             if (processGpu.Usage.TryGetValue(pid, out usage)) {
                                 // A cached GPU sample must not be attributed to a recycled PID.
-                                try {
-                                    if (p.StartTime.ToUniversalTime() > processGpu.SampleTime) continue;
-                                } catch {
+                                if (started > 0) {
+                                    if (started > processGpu.SampleTime.ToFileTimeUtc()) continue;
+                                } else {
                                     // Protected processes may deny StartTime. Cache only a matching name.
                                     if (tick % 2 == 0) usage.ProcessName = name;
                                     else if (!String.Equals(name, usage.ProcessName, StringComparison.OrdinalIgnoreCase)) continue;
@@ -628,7 +683,6 @@ namespace SysTelemetry {
                                 app.VramMb += usage.Bytes / 1048576.0;
                             }
                         } catch { }
-                        finally { p.Dispose(); }
                     }
                     prevProcCpu = nextCpu;
                 } catch { }
@@ -702,8 +756,11 @@ namespace SysTelemetry {
                 }
 
                 tick++;
-                Thread.Sleep(intervalMs);
+                Thread.Sleep((int)Math.Max(50, intervalMs - sw.ElapsedMilliseconds));
             }
+            nvidia.Dispose();
+            totals.Dispose();
+            processGpu.Close();
         }
     }
 }

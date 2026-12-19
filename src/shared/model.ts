@@ -40,6 +40,8 @@ export type Action =
 import type { Studio, Command, FilePreview, PortInfo, AgentPlanResult } from "./studio"
 export interface Snapshot { revision: number; version: string; studio: Studio; data: Data; mini: boolean; platform: string; maximized?: boolean; fullscreen?: boolean }
 export interface Desktop {
+  weather(force?: boolean): Promise<import('./weather').WeatherReport>
+  weatherSource(): Promise<void>
   drive(action: import('./drive').DriveAction, value?: string): Promise<import('./drive').DriveState>
   driveDrop(files: File[]): Promise<import('./drive').DriveState>
   transfer(action: import('./transfer').TransferAction, value?: string): Promise<import('./transfer').TransferState>
@@ -60,6 +62,7 @@ export interface Desktop {
   listPorts(): Promise<PortInfo[]>
   processIcon(id: import('./processes').TaskId): Promise<string>
   listProcesses(): Promise<import('./processes').TaskRow[]>
+  systemView(view: 'overview' | 'processes' | 'off'): void
   endProcess(id: import('./processes').TaskId): Promise<boolean>
   revealProcess(id: import('./processes').TaskId): Promise<void>
   releasePort(port: PortInfo): Promise<boolean>

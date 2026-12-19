@@ -1,0 +1,50 @@
+.sky-page .wx {background:linear-gradient(112deg,color-mix(in srgb,var(--info) 6%,transparent),transparent 50%),var(--surface-1)}
+.wx .sky-heading {gap:8px;flex-wrap:wrap;margin-bottom:10px}
+.wx h2 span {max-width:15em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-weight:400;color:var(--muted)}
+.wx-update,.wx-body,.wx-current,.wx-temp,.wx-wind,.wx-air div,.wx-day div,.wx-day small {display:flex;align-items:center}
+.wx .wx-update {gap:10px;color:var(--faint);font-size:var(--fs-caption);margin-left:auto}
+.wx-source {font-size:inherit;color:var(--muted);background:transparent}
+.wx-source:hover {color:var(--accent)}
+.wx .wx-update button.icon-btn {width:24px;height:24px}
+.wx-empty {font-size:var(--fs-small);color:var(--muted);margin:12px 0}
+.wx-disabled {display:flex;align-items:center;justify-content:space-between;gap:12px}
+.wx-disabled strong {font-size:var(--fs-body);font-weight:600}
+.wx-disabled p {font-size:var(--fs-caption);color:var(--muted);margin:5px 0 0;line-height:1.6}
+.wx-disabled button {flex:none}
+.wx-body {gap:14px;font-size:var(--fs-small)}
+.wx-current {gap:18px;flex:none}
+.wx-temp {gap:7px}
+.wx-temp svg {width:30px;height:30px}
+.wx-temp strong {font-weight:550;font-size:31px;line-height:1.1}
+.wx-sun {color:var(--accent)}
+.wx-cloud {color:color-mix(in srgb,var(--info) 60%,var(--text))}
+.wx-hint,.wx-wind,.wx-air,.wx-day>span,.wx-body small,.wx-day strong span {font-size:var(--fs-caption);color:var(--muted)}
+.wx-hint {margin:7px 0 5px}
+.wx-hint span {margin-left:8px}
+.wx-wind,.wx-day div,.wx-day small {gap:4px}
+.wx-air {min-width:115px}
+.wx-air div {gap:6px;flex-wrap:wrap;margin:7px 0}
+.wx-aqi {display:inline-block;border-radius:5px;padding:2px 6px;background:color-mix(in srgb,currentColor 12%,transparent);font-weight:600}
+.wx-aqi.clean {color:var(--mkt-green)}
+.wx-aqi.moderate {color:var(--accent)}
+.wx-aqi.poor {color:var(--mkt-red)}
+.wx-days {display:grid;grid-template-columns:repeat(5,minmax(0,1fr));flex:1;min-width:0;border-left:1px solid var(--line);padding-left:10px}
+.wx-day {display:grid;justify-items:center;gap:4px;white-space:nowrap}
+.wx-day div svg {width:16px;height:16px}
+.wx-day strong {font-weight:600}
+.wx-day strong span {margin-left:3px;font-weight:400}
+.wx-day small svg {color:var(--info)}
+@container(max-width:815px) {
+  .wx-body {display:grid;gap:12px}
+  .wx-current {justify-content:space-between;gap:10px}
+  .wx-days {padding:10px 0 0;border:0;border-top:1px solid var(--line)}
+}
+@container(max-width:460px) {
+  .wx-day div {flex-direction:column;font-size:11px}
+  .wx-day strong {font-size:11px}
+  .wx-day strong span {margin:0}
+  .wx-day small {gap:1px;font-size:10px}
+  .wx-current {flex-wrap:wrap}
+  .wx .wx-update {gap:5px}
+  .wx-temp strong {font-size:26px}
+}

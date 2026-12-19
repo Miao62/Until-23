@@ -599,7 +599,8 @@ export default function App() {
   const marketPulse = mktSummary && mktSummary.count > 0
     ? (mktSummary.down === 0 ? `${mktSummary.up} 涨` : mktSummary.up === 0 ? `${mktSummary.down} 跌` : `${mktSummary.up}涨 ${mktSummary.down}跌`)
     : '行情加载'
-  const cpuBadge = studio.telemetry.current ? `${Math.round(studio.telemetry.current.cpu.percent)}%` : ''
+  const cpuPercent = studio.telemetry.totals?.cpu ?? studio.telemetry.current?.cpu.percent
+  const cpuBadge = cpuPercent != null ? `${Math.round(cpuPercent)}%` : ''
 
   const badges: Record<Tab, string> = {
     today: t.remaining + '%',
@@ -617,7 +618,7 @@ export default function App() {
   const signal = (name: Tab) =>
     name === 'transfer' && sharing ? 'ok breathe' : name === 'quota' && total.low && total.low.value < 20 ? 'warning'
       : name === 'room' && studio.room.active ? 'ok breathe'
-          : name === 'system' && (studio.telemetry.current?.cpu.percent ?? 0) >= 90 ? 'warning'
+          : name === 'system' && (cpuPercent ?? 0) >= 90 ? 'warning'
             : ''
 
   const miniAlert = studio.config.aiEnabled && total.low?.value === 0 ? 'warning' : ''
@@ -715,6 +716,7 @@ export default function App() {
         <motion.div
           key={wide ? 'studio-shell' : 'focus-shell'}
           className="stage-layout"
+          data-tab={wide ? tab : undefined}
           initial={{ opacity: 0.45, scale: wide ? 0.99 : 0.975 }}
           animate={{ opacity: 1, scale: 1 }}
           transition={{ duration: 0.22, ease: EASE_DRAWER }}
@@ -777,7 +779,7 @@ export default function App() {
                       onApplyPreset={applySoundPreset} onBrainwave={changeBrainwave} onBrainwaveLevel={changeBrainwaveLevel}
                       onOpenWrapup={() => setWrapupOpen(true)}
                     />
-                    : tab === 'sky' ? <SkyView loc={studio.config.astroLocation} deadline={settings.deadline} send={command} />
+                    : tab === 'sky' ? <SkyView loc={studio.config.astroLocation} weatherEnabled={studio.config.weatherEnabled} deadline={settings.deadline} send={command} />
                     : tab === 'market'
                       ? <MarketPage studio={studio} send={command} notify={setMessage} />
                       : tab === 'system'

@@ -2,7 +2,7 @@ import { isAssetMarketOpen } from './marketHours'
 import type { MarketAssetId, MarketQuote } from './studio'
 
 export const MINUTE = 60_000
-export const MINUTE_LIMIT = 120
+export const MINUTE_LIMIT = 24 * 60
 export type MinuteSource = 'binance' | 'kraken' | 'yahoo' | 'sina' | 'eastmoney'
 export interface MinuteBar {
   time: number
@@ -23,6 +23,16 @@ export interface MinuteView {
 }
 
 export const minuteStart = (ms: number) => Math.floor(ms / MINUTE) * MINUTE
+
+// Anchor at the last quote, even at weekends. A lunch break or an overnight
+// closure must not stretch a one-day chart into several trading days.
+function withinDay(sorted: MinuteBar[]): MinuteBar[] {
+  if (!sorted.length) return sorted
+  const limit = sorted[sorted.length - 1].time - MINUTE_LIMIT * MINUTE
+  let i = Math.max(0, sorted.length - MINUTE_LIMIT)
+  while (sorted[i].time <= limit) i++
+  return i ? sorted.slice(i) : sorted
+}
 
 // Distinguish a skipped trading minute from lunch, maintenance and overnight breaks.
 export function missingMinutes(id: MarketAssetId, left: number, right: number) {
@@ -100,7 +110,7 @@ export function readMinuteBars(source: MinuteSource, raw: unknown, now = Date.no
       if (Array.isArray(row)) add(price(row[0]) * (source === 'binance' ? 1 : 1000), row[1], row[2], row[3], row[4])
     }
   }
-  return [...byTime.values()].sort((a,b) => a.time - b.time).slice(-MINUTE_LIMIT)
+  return withinDay([...byTime.values()].sort((a,b) => a.time - b.time))
 }
 
 export function applyMinuteTick(bars: MinuteBar[], q: MarketQuote): MinuteBar[] {
@@ -110,7 +120,7 @@ export function applyMinuteTick(bars: MinuteBar[], q: MarketQuote): MinuteBar[] 
   const time = minuteStart(t)
   const prev = bars.at(-1)
   if (!prev || time > prev.time) {
-    return [...bars.slice(1 - MINUTE_LIMIT), { time, open: p, high: p, low: p, close: p, tickAt: t }]
+    return withinDay([...bars, { time, open: p, high: p, low: p, close: p, tickAt: t }])
   }
   if (time < prev.time || (prev.tickAt && (t < prev.tickAt || (t === prev.tickAt && p === prev.close)))) return bars
   return [...bars.slice(0, -1), {
@@ -131,5 +141,5 @@ export function reconcileMinutes(bars: MinuteBar[], history: MinuteBar[], now: n
       byTime.set(bar.time, bar)
     }
   }
-  return [...byTime.values()].sort((a,b) => a.time - b.time).slice(-MINUTE_LIMIT)
+  return withinDay([...byTime.values()].sort((a,b) => a.time - b.time))
 }

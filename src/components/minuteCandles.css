@@ -47,3 +47,17 @@
   .minute-legend{gap:2px 8px}
   .minute-legend time{flex-basis:100%}
 }
+.minute-plot{touch-action:pan-y;user-select:none}
+.minute-plot:active{cursor:grabbing}
+.minute-tools,.minute-zoom,.minute-zoom button,.minute-follow{display:flex;align-items:center}
+.minute-tools{flex-wrap:wrap;gap:6px 12px;margin-top:8px}
+.minute-zoom{border-radius:var(--r-sm);padding:2px;gap:2px;background:var(--surface-2)}
+.minute-zoom span{min-width:54px;text-align:center;font-variant-numeric:tabular-nums}
+.minute-zoom button,.minute-follow{height:23px;gap:5px;padding:0 8px;justify-content:center;color:var(--muted);font-size:inherit;border-radius:calc(var(--r-sm) - 2px)}
+.minute-zoom button:disabled{opacity:.35;cursor:default}
+.minute-zoom button:enabled:hover,.minute-zoom button[aria-pressed=true],.minute-follow{background:var(--tint);color:var(--accent)}
+.minute-follow,.minute-instructions{margin-left:auto}
+.minute-follow:hover{color:var(--text)}
+.minute-instructions,.minute-span{color:var(--faint);white-space:nowrap}
+@container(max-width:610px){.minute-instructions{display:none}}
+@container(max-width:470px){.minute-span{order:3;flex-basis:100%}}

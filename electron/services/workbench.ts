@@ -48,6 +48,7 @@ export class Workbench {
   private delayedStart?: NodeJS.Timeout
   private started = false
   private fedStarted = false
+  private systemView: 'overview' | 'processes' | 'off' = 'off'
   private closed = false
 
   constructor(
@@ -80,7 +81,7 @@ export class Workbench {
         buttons: ['取消', '结束进程'], defaultId: 0, cancelId: 0, noLink: true
       })
       return result.response === 1 && !this.closed && !win.isDestroyed()
-    })
+    }, (cpu, memory) => this.telemetry.ingestTotals(cpu, memory))
     this.agent = new PaletteAgentService(dataDir, this.processes)
   }
 
@@ -132,12 +133,24 @@ export class Workbench {
     return result
   }
 
+  setSystemView(view: 'overview' | 'processes' | 'off') {
+    if (this.closed || (view !== 'off' && this.tab !== 'system')) return
+    this.systemView = view
+    this.syncSystem()
+  }
+
+  private syncSystem() {
+    const active = this.visible && this.mode === 'studio' && this.tab === 'system' && this.systemView !== 'off'
+    this.telemetry.setActive(active, this.systemView === 'overview')
+    if (!active || this.systemView !== 'processes') this.processes.stop()
+  }
+
   syncActivity() {
     const inStudio = this.visible && this.mode === 'studio'
     this.market.setActive(inStudio && this.tab === 'market')
     this.macro.setActive(inStudio && this.tab === 'market')
     this.portfolio.setActive(inStudio && this.tab === 'market')
-    this.telemetry.setActive(inStudio && this.tab === 'system')
+    this.syncSystem()
     if (inStudio && this.tab === 'search') this.search.ensureReady()
     if (inStudio && this.tab === 'market' && !this.fedStarted) {
       this.fedStarted = true
@@ -349,6 +362,7 @@ export class Workbench {
     this.fed.stop()
     this.portfolio.stop()
     this.telemetry.stop()
+    this.processes.stop()
     this.search.stop()
     this.clip.stop()
     this.agent.stop()

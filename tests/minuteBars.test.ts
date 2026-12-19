@@ -45,9 +45,9 @@ test('盘中只更新最后一根，跨分钟由首个报价开线，休市或�
     {tickAt:start+MINUTE-1},{tickAt:start+4*MINUTE},{at:start+5*MINUTE}]) {
     assert.equal(applyMinuteTick(next,{...q(MINUTE+30,199),...bad}),next)
   }
-  for(let i=1;i<=200;i++) bars=applyMinuteTick(bars,q(i*MINUTE,i))
+  for(let i=1;i<=MINUTE_LIMIT+80;i++) bars=applyMinuteTick(bars,q(i*MINUTE,i))
   assert.equal(bars.length,MINUTE_LIMIT)
-  assert.equal(bars.at(-1)?.close,200)
+  assert.equal(bars.at(-1)?.close,MINUTE_LIMIT+80)
 })
 
 test('较晚返回的历史请求不能回滚当根最新价，收线后用完整分钟数据校准', () => {

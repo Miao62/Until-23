@@ -252,6 +252,7 @@ export interface TelemetrySample {
 }
 
 export interface TelemetryState {
+  totals?: { cpu: number | null; memory: number }
   active: boolean
   revision?: number
   current: TelemetrySample | null
@@ -299,6 +300,7 @@ export interface SearchState {
 
 export const studioDefaults = {
   astroLocation: defaultLocation(),
+  weatherEnabled: false,
   tray: true,
   stayStudio: true,
   redUp: true, // true = 红涨绿跌 (CN), false = 绿涨红跌 (Global)

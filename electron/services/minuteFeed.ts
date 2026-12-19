@@ -1,5 +1,5 @@
 import { MARKET_ASSETS, type MarketAssetDef, type MarketAssetId, type MarketQuote } from '../../src/shared/studio'
-import { MINUTE, applyMinuteTick, minuteStart, missingMinutes, readMinuteBars, reconcileMinutes, type MinuteBar, type MinuteSource, type MinuteView } from '../../src/shared/minuteBars'
+import { MINUTE, MINUTE_LIMIT, applyMinuteTick, minuteStart, missingMinutes, readMinuteBars, reconcileMinutes, type MinuteBar, type MinuteSource, type MinuteView } from '../../src/shared/minuteBars'
 import { isAssetMarketOpen } from '../../src/shared/marketHours'
 
 type FetchJson = (url: string, signal: AbortSignal, referer?: string) => Promise<unknown>
@@ -8,20 +8,23 @@ type Series = MinuteView & { next: number; open?: boolean }
 const indexSymbols = { sse: '1.000001', chinext: '0.399006', hsi: '100.HSI' } as const
 
 function endpoints(asset: MarketAssetDef, venue: MinuteSource): [MinuteSource, string, string?][] {
-  if (venue === 'binance') return [['binance', 'https://data-api.binance.vision/api/v3/klines?symbol=BTCUSDT&interval=1m&limit=120']]
-  if (venue === 'kraken') return [['kraken', 'https://api.kraken.com/0/public/OHLC?pair=XBTUSD&interval=1']]
-  const path = '/v8/finance/chart/' + encodeURIComponent(asset.symbol) + '?interval=1m&range=1d'
+  if (venue === 'binance') return [['binance', 'https://data-api.binance.vision/api/v3/klines?symbol=BTCUSDT&interval=1m&limit=1000']]
+  const path = '/v8/finance/chart/' + encodeURIComponent(asset.symbol) + '?interval=1m&range=2d'
   const urls: [MinuteSource, string, string?][] = [
     ['yahoo', 'https://query1.finance.yahoo.com' + path],
     ['yahoo', 'https://query2.finance.yahoo.com' + path]
   ]
+  if (venue === 'kraken') {
+    urls.unshift(['kraken', 'https://api.kraken.com/0/public/OHLC?pair=XBTUSD&interval=1'])
+    return urls
+  }
   if (asset.id === 'sse' || asset.id === 'chinext') {
     urls.unshift(['sina', 'https://quotes.sina.cn/cn/api/openapi.php/CN_MarketDataService.getKLineData?symbol=' +
-      asset.sina + '&scale=1&ma=no&datalen=120', 'https://finance.sina.com.cn/'])
+      asset.sina + '&scale=1&ma=no&datalen=480', 'https://finance.sina.com.cn/'])
   }
   if (asset.group === 'asia') {
     urls.unshift(['eastmoney', 'https://push2his.eastmoney.com/api/qt/stock/kline/get?secid=' + indexSymbols[asset.id] +
-      '&fields1=f1,f2,f3,f4,f5,f6&fields2=f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61&klt=1&fqt=0&end=20500101&lmt=120',
+      '&fields1=f1,f2,f3,f4,f5,f6&fields2=f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61&klt=1&fqt=0&end=20500101&lmt=480',
       'https://quote.eastmoney.com/'])
   } else if (asset.group === 'futures' || asset.group === 'commodity') {
     const symbol = asset.sina.slice(3)
@@ -34,6 +37,16 @@ function endpoints(asset: MarketAssetDef, venue: MinuteSource): [MinuteSource, s
 function venueFor(q: MarketQuote): MinuteSource {
   if (q.id === 'btc') return q.source === 'kraken' || q.source === 'yahoo' ? 'kraken' : 'binance'
   return q.group === 'asia' ? 'eastmoney' : 'sina'
+}
+
+function needsEarlier(asset: MarketAssetDef, bars: MinuteBar[]) {
+  if (asset.group === 'asia' && bars.length >= (asset.id === 'hsi' ? 330 : 240)) return false
+  const floor = bars.at(-1)!.time - (MINUTE_LIMIT - 1) * MINUTE
+  // Don't make a second request just because the exchange was closed.
+  for (let time = bars[0].time - MINUTE; time >= floor; time -= 10 * MINUTE) {
+    if (isAssetMarketOpen(asset.id, time)) return true
+  }
+  return false
 }
 
 // The existing one-second feeds supply samples. Only the selected chart
@@ -96,10 +109,11 @@ export class MinuteFeed {
   }
 
   private async load(asset: MarketAssetDef, venue: MinuteSource, entry: Series, request: AbortController) {
-    let history: MinuteBar[] = []
     let primary: MinuteSource | undefined
-    let supplement: MinuteSource | undefined
-    for (const [source, url, referer] of endpoints(asset, venue)) {
+    const urls = endpoints(asset, venue)
+    for (const [source, url, referer] of urls) {
+      // Yahoo BTC-USD can extend the shorter Kraken USD history, never USDT.
+      if (venue === 'kraken' && source === 'yahoo' && !primary) break
       try {
         const raw = await this.json(url, request.signal, referer)
         if (request.signal.aborted) return
@@ -109,23 +123,38 @@ export class MinuteFeed {
         }
         const rows = readMinuteBars(source, raw)
         if (!rows.length) continue
-        // Keep primary OHLC where available. A backup may fill only missing
-        // timestamps. Never backfill with invented prices or shift delayed bars.
+        const now = Date.now()
+        // A secondary feed may only fill missing timestamps. In particular a
+        // delayed close must never replace a previously synchronized live bar.
         if (!primary) {
           primary = source
-          history = rows
+          const known = new Set(entry.bars.map(b => b.time))
+          const usable = primary === 'yahoo' ? rows.filter(b => !known.has(b.time)) : rows
+          entry.bars = reconcileMinutes(entry.bars, usable, now)
+          if (entry.source !== source || rows[0].time <= entry.bars[0].time) entry.supplement = undefined
+          entry.source = source
+          entry.failed = false
         } else {
-          const times = new Set(history.map(b => b.time))
-          const extra = rows.filter(b => b.time > history[0].time && !times.has(b.time))
+          const times = new Set(entry.bars.map(b => b.time))
+          const end = entry.bars.at(-1)!.time
+          const extra = rows.filter(b => b.time <= end && b.time > end - MINUTE_LIMIT * MINUTE && !times.has(b.time))
           if (extra.length) {
-            history = reconcileMinutes(history, extra, Date.now())
-            supplement = source
+            entry.bars = reconcileMinutes(entry.bars, extra, now)
+            if (source !== primary) entry.supplement = source
           }
         }
-        const lastTick = entry.bars.at(-1)
-        const behind = lastTick?.tickAt && lastTick.time - history.at(-1)!.time > MINUTE
-        const holes = history.some((b,i) => i > 0 && missingMinutes(asset.id, history[i-1].time, b.time))
-        if ((!behind && !holes) || source === 'yahoo') break
+        if (source === 'yahoo' || url.includes('&endTime=')) break
+        const bars = entry.bars
+        const earlier = needsEarlier(asset, bars)
+        const holes = bars.some((b,i) => i > 0 && missingMinutes(asset.id, bars[i-1].time, b.time))
+        if (!earlier && !holes) break
+        if (source === 'binance') {
+          if (rows.length < 1000) break
+          const cursor = rows[0].time - 1
+          urls.push(['binance', url.replace('limit=1000', 'limit=' + (MINUTE_LIMIT - 1000)) + '&endTime=' + cursor])
+        }
+        // Make the current chart usable while the older page is in flight.
+        this.publish(entry)
       } catch {
         if (request.signal.aborted) return
       }
@@ -133,13 +162,6 @@ export class MinuteFeed {
     if (request.signal.aborted) return
     const now = Date.now()
     if (primary) {
-      // A delayed fallback must not replace previously synchronized live candles.
-      const known = new Set(entry.bars.map(b => b.time))
-      const usable = primary === 'yahoo' ? history.filter(b => !known.has(b.time)) : history
-      entry.bars = reconcileMinutes(entry.bars, usable, now)
-      entry.source = primary
-      entry.supplement = supplement
-      entry.failed = false
       const open = isAssetMarketOpen(asset.id, now)
       if (!open) entry.next = now + 5 * MINUTE
       else if (primary !== venue) entry.next = now + 15_000
