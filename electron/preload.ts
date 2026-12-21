@@ -3,6 +3,11 @@ import { contextBridge, ipcRenderer, webUtils } from 'electron'
 import type { Desktop } from '../src/shared/model'
 import type { Update } from '../src/shared/updates'
 const until: Desktop = {
+  paperRead: () => ipcRenderer.invoke('until:paper-read'),
+  paperSave: book => ipcRenderer.invoke('until:paper-save', book),
+  paperTick: () => ipcRenderer.invoke('until:paper-tick'),
+  paperHistory: () => ipcRenderer.invoke('until:paper-history'),
+  paperStop: () => ipcRenderer.send('until:paper-stop'),
   drive: (action, value) => ipcRenderer.invoke('until:drive', action, value),
   driveDrop: files => ipcRenderer.invoke('until:drive-drop', files.slice(0, 201).map(f => webUtils.getPathForFile(f))),
   transfer: (action, value) => ipcRenderer.invoke('until:transfer', action, value),

@@ -5,6 +5,9 @@ import type { TransferAction } from '../src/shared/transfer'
 import { mkdir } from 'node:fs/promises'
 import phonePage from './phone.html?raw'
 import { Workbench } from './services/workbench'
+import { PaperStream } from './services/paperStream'
+import { PaperService } from './services/paperService'
+import type { PaperAccount } from '../src/shared/paperAccount'
 import { WeatherService } from './services/weatherService'
 import { previewLocalFile } from './services/filePreview'
 import type { TaskId } from '../src/shared/processes'
@@ -256,6 +259,27 @@ function attachIpc(updateTray: () => void) {
   const trusted = (event: Electron.IpcMainEvent | Electron.IpcMainInvokeEvent) =>
     event.sender === win.webContents && event.senderFrame === win.webContents.mainFrame
   const check = (e: Electron.IpcMainInvokeEvent) => { if (!trusted(e)) throw Error('无效的窗口。') }
+  const paper = new PaperService(app.getPath('userData'), async (url, cancel, referer) => {
+    const headers: Record<string, string> = { 'User-Agent': 'Mozilla/5.0' }
+    if (referer) headers.Referer = referer
+    const signal = AbortSignal.any([cancel, AbortSignal.timeout(referer ? 2600 : 5800)])
+    const r = await net.fetch(url, { headers, signal, redirect: 'error', cache: 'no-store', credentials: 'omit' })
+    if (!r.ok) throw Error('行情源暂不可用')
+    return referer ? new TextDecoder('gbk').decode(await r.arrayBuffer()) : r.text()
+  }, new PaperStream())
+  const checkPaper = (e: Electron.IpcMainInvokeEvent) => {
+    check(e)
+    if (bench.tab !== 'market' || bench.mode !== 'studio' || mini || quitting) throw Error('请在市场页操作')
+  }
+  ipcMain.handle('until:paper-read', e => { checkPaper(e); return paper.read() })
+  ipcMain.handle('until:paper-save', (e, book: PaperAccount) => { checkPaper(e); return paper.save(book) })
+  ipcMain.handle('until:paper-tick', e => { checkPaper(e); return paper.tick() })
+  ipcMain.handle('until:paper-history', e => { checkPaper(e); return paper.history() })
+  ipcMain.on('until:paper-stop', e => { if (trusted(e)) paper.stop() })
+  win.on('hide', () => paper.stop())
+  win.on('minimize', () => paper.stop())
+  win.webContents.on('render-process-gone', () => paper.stop())
+  app.once('before-quit', () => paper.stop())
   stopDrive = attachDrive(win, e => {
     check(e)
     if (bench.tab !== 'drive' || mini || quitting) throw Error('请在云盘页操作')

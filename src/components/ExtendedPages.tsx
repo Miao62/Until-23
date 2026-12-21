@@ -20,6 +20,7 @@ import {
 } from '../shared/studio'
 import { appName, processTip, resourceHotspots } from '../shared/telemetry'
 import { RefreshCountdown, type Dispatch } from './StudioPages'
+import { PaperView } from './PaperView'
 import { PortfolioView } from './PortfolioView'
 import { MinuteCandles } from './MinuteCandles'
 import type { MinuteView } from '../shared/minuteBars'
@@ -250,7 +251,8 @@ const MARKET_VIEWS = [
   { id: 'global', label: '全球指数' },
   { id: 'macro', label: '市场指标' },
   { id: 'fed', label: '美联储/通胀' },
-  { id: 'etf', label: '我的 ETF' }
+  { id: 'etf', label: '我的 ETF' },
+  { id: 'paper', label: '模拟账户' }
 ] as const
 type MarketViewId = typeof MARKET_VIEWS[number]['id']
 
@@ -412,8 +414,8 @@ export const MarketPage = memo(function MarketPage({ studio: s, send, notify }: 
     setIntroPhase('done')
   }
 
-  const eyebrow = view === 'global' ? 'GLOBAL MARKETS' : view === 'macro' ? 'MACRO INDICATORS' : view === 'fed' ? 'FED & INFLATION DESK' : 'PERSONAL ACTIVE ETF'
-  const heading = view === 'global' ? '市场仪表盘' : view === 'macro' ? '市场指标' : view === 'fed' ? '美联储与通胀' : '我的主动基金'
+  const eyebrow = view === 'global' ? 'GLOBAL MARKETS' : view === 'macro' ? 'MACRO INDICATORS' : view === 'fed' ? 'FED & INFLATION DESK' : view === 'paper' ? 'PAPER TRADING' : 'PERSONAL ACTIVE ETF'
+  const heading = view === 'global' ? '市场仪表盘' : view === 'macro' ? '市场指标' : view === 'fed' ? '美联储与通胀' : view === 'paper' ? '模拟账户' : '我的主动基金'
   const isBusy = view === 'global' ? m.busy : view === 'macro' ? s.macro.busy : view === 'fed' ? s.fed.busy : s.portfolio.busy
   const refreshCmd = view === 'global' ? 'marketRefresh' : view === 'macro' ? 'macroRefresh' : 'fedRefresh'
 
@@ -456,7 +458,7 @@ export const MarketPage = memo(function MarketPage({ studio: s, send, notify }: 
             <Sparkles size={13} />{redUp ? '红涨绿跌' : '绿涨红跌'}
           </button>
         )}
-        {view !== 'etf' && (
+        {view !== 'etf' && view !== 'paper' && (
           <motion.button
             whileTap={{ scale: 0.96 }}
             className="subtle"
@@ -481,7 +483,9 @@ export const MarketPage = memo(function MarketPage({ studio: s, send, notify }: 
         transition={{ duration: 0.18, ease: EASE_OUT }}
         className="mkt-stage"
       >
-        {view === 'etf' ? (
+        {view === 'paper' ? (
+          <PaperView portfolio={s.portfolio} />
+        ) : view === 'etf' ? (
           <PortfolioView portfolio={s.portfolio} redUp={redUp} send={send} notify={notify} />
         ) : view === 'macro' ? (
           <MacroView macro={s.macro} redUp={redUp} />

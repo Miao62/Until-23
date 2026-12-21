@@ -7,7 +7,7 @@
   安排今天的时间，查看行情与电脑负载，找文件、传照片，也能和多个 AI 一起讨论。
 </p>
 <p align="center">
-  <a href="https://github.com/Miao62/Until-23/releases/download/v5.6.0/Until.23.Community.Setup.5.6.0.exe"><strong>下载 Windows x64 安装包</strong></a>
+  <a href="https://github.com/Miao62/Until-23/releases/download/v5.7.0/Until.23.Community.Setup.5.7.0.exe"><strong>下载 Windows x64 安装包</strong></a>
   · <a href="#功能导航">按页浏览</a>
   · <a href="#安装与校验">安装说明</a>
 </p>
@@ -63,7 +63,7 @@
 
 ## 市场
 
-按 `Ctrl+2` 打开市场仪表盘。顶部四个标签分别用来看资产走势、比较宏观指标、跟踪经济日历和分析个人持仓。
+按 `Ctrl+2` 打开市场仪表盘。在顶部五个标签间切换，可以跟踪全球行情、查看宏观数据和经济日历，或管理自己的组合。只想看几只美股现在合计值多少钱？直接打开[模拟账户](#美股模拟账户)。
 
 **全球指数**　八张卡片展示标普 500 期货、纳指 100 期货、黄金、白银、BTC、上证指数、创业板指数和恒生指数。卡片上的小图展示日 K 趋势。点开任意卡片，默认进入 **1 分钟 K 线**，也可以切换到「日 K」或设置价格预警。
 
@@ -113,6 +113,28 @@
 <summary>查看模拟净值、持仓分布与成分股明细</summary>
 
 ![我的 ETF 页。虚构的五只股票组成示例组合，左侧比较净值，右侧显示权重，下方列出每只股票。](docs/images/portfolio.png)
+
+</details>
+
+### 美股模拟账户
+
+打开「市场 → 模拟账户」，点「录入持仓」，只填**美股代码和股数**。例如，填入 `AAPL` 和 `2.5`，就能跟踪 2.5 股苹果的市值，无需填写成本价。
+
+![模拟账户示例。左侧是持仓总市值和今日涨跌，右侧是日内走势，下方按股票列出现价、市值和权重。](docs/images/paper.png)
+
+- **查看市值**　常规交易时段，打开此页时每秒刷新。报价有变化，金额中对应的数字会上下滚动。今日涨跌以昨收为基准。点眼睛图标可以隐藏股数和金额。
+- **切换币种**　选 USD、CNY 或 HKD，单只市值、总市值和当日涨跌额一起换算。每股现价始终显示美元。
+- **回看走势**　「分时」按当前股数和汇率回看日内市值。「1 分」「5 分」显示本次打开页面后采集的走势。超过 12 只股票或缺少可对齐的分钟报价时，图表使用本次采集记录。
+- **调整持仓**　点击一行股票可直接修改股数。已有「我的 ETF」持仓时，可以从编辑框复制其中的美股。保存后两边独立，修改模拟账户不会改动原组合。
+
+<details>
+<summary>查看录入框和金额滚动演示</summary>
+
+![模拟持仓编辑框。每行只需填写美股代码和股数，可添加、移除和保存股票。](docs/images/paper-entry.png)
+
+点页面右下角的「动画演示」，休市时也能用虚拟价格体验滚动数字。点「返回行情」即可回到自己的模拟持仓。
+
+![动画演示。示例账户的金额随虚拟价格滚动，并从美元切换到人民币和港元。](docs/images/paper-roll.gif)
 
 </details>
 
@@ -231,21 +253,21 @@
 
 ## 安装与校验
 
-从 [v5.6.0 发行页](https://github.com/Miao62/Until-23/releases/tag/v5.6.0) 下载 Windows x64 的 `.exe` 安装包。已有社区版可直接安装升级，无需安装 Node.js 或 Git。安装包尚未进行 Windows 代码签名，建议在运行前核对文件。
+从 [v5.7.0 发行页](https://github.com/Miao62/Until-23/releases/tag/v5.7.0) 下载 Windows x64 的 `.exe` 安装包。已有社区版可直接安装升级，无需安装 Node.js 或 Git。安装包尚未进行 Windows 代码签名，建议在运行前核对文件。
 
 <details>
-<summary><strong>如何核对 v5.6.0 安装包的 SHA-256？</strong></summary>
+<summary><strong>如何核对 v5.7.0 安装包的 SHA-256？</strong></summary>
 
 在下载目录打开 PowerShell，运行以下命令。
 
 ```powershell
-Get-FileHash -Algorithm SHA256 '.\Until.23.Community.Setup.5.6.0.exe'
+Get-FileHash -Algorithm SHA256 '.\Until.23.Community.Setup.5.7.0.exe'
 ```
 
 核对输出中的 `Hash` 是否与下面的值一致，字母大小写不影响结果。如果不一致，请勿运行该文件。
 
 ```text
-a6ac38686a7199c5d9176b4adbeb2696718173e1b535db7390f2d7ec5a1dac16
+2d3987319d4b9892ea31a6861ad002291afefee8adfbd5b69ca91fc98c28bf6d
 ```
 
 </details>
@@ -253,6 +275,8 @@ a6ac38686a7199c5d9176b4adbeb2696718173e1b535db7390f2d7ec5a1dac16
 ## 连接与数据
 
 社区版使用独立的 Windows 应用标识 `studio.until23.community` 和用户数据目录。**AI 连接、向 AI 提供目标或持仓摘要、剪贴板历史和 Everything 全盘索引默认关闭。** 云盘需单独授权，手机互传需手动开启。
+
+**模拟账户**只在本机保存美股代码和股数。查询报价时会向 Yahoo Finance、新浪财经或腾讯财经发送股票代码，股数留在本机。行情和汇率可能延迟，缺报时会标注缓存或等待报价。模拟账户不会连接券商或提交订单。
 
 **城市天气默认关闭。** 开启后，天象页会将观测地的经纬度（保留两位小数）和时区发送给 [Open-Meteo](https://open-meteo.com/en/docs)，获取天气及 [CAMS 空气质量预报](https://open-meteo.com/en/docs/air-quality-api)。自定义地名留在本机。右上角的云朵关闭按钮可停止请求。
 

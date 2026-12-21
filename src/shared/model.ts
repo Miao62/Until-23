@@ -40,6 +40,11 @@ export type Action =
 import type { Studio, Command, FilePreview, PortInfo, AgentPlanResult } from "./studio"
 export interface Snapshot { revision: number; version: string; studio: Studio; data: Data; mini: boolean; platform: string; maximized?: boolean; fullscreen?: boolean }
 export interface Desktop {
+  paperRead(): Promise<import('./paperAccount').PaperAccount | null>
+  paperSave(book: import('./paperAccount').PaperAccount): Promise<import('./paperAccount').PaperAccount>
+  paperTick(): Promise<import('./paperAccount').Tape>
+  paperHistory(): Promise<import('./paperAccount').History>
+  paperStop(): void
   weather(force?: boolean): Promise<import('./weather').WeatherReport>
   weatherSource(): Promise<void>
   drive(action: import('./drive').DriveAction, value?: string): Promise<import('./drive').DriveState>
