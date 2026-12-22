@@ -183,7 +183,7 @@ export class Workbench {
   }
 
   async command(c: Command) {
-    if (!this.config().aiEnabled && ['refresh', 'usageRefresh', 'codexAccountsRefresh', 'codexAccountsImport', 'codexAccountAdd', 'codexAccountSwitch', 'codexAccountRemove', 'codexAutoRestart', 'send', 'resume', 'export', 'new', 'pause'].includes(c.type)) throw Error('请先在设置中连接 AI')
+    if (!this.config().aiEnabled && ['refresh', 'usageRefresh', 'usagePulse', 'codexAccountsRefresh', 'codexAccountsImport', 'codexAccountAdd', 'codexAccountSwitch', 'codexAccountRemove', 'codexAutoRestart', 'send', 'resume', 'export', 'new', 'pause'].includes(c.type)) throw Error('请先在设置中连接 AI')
     switch (c.type) {
       case 'tab':
         if (!Object.hasOwn(tabs, c.tab) || !tabEnabled(c.tab, this.config().aiEnabled)) throw Error('未知页面')
@@ -230,6 +230,9 @@ export class Workbench {
       case 'codexAccountSwitch': await this.codexAccounts.switchAccount(c.id); break
       case 'codexAccountRemove': this.codexAccounts.removeAccount(c.id); break
       case 'codexAutoRestart': this.codexAccounts.setAutoRestart(c.enabled); break
+      case 'usagePulse':
+        if (this.config().aiEnabled && this.visible && this.tab === 'quota' && this.mode === 'studio') await this.usage.pulse()
+        break
       case 'usageRefresh': await this.usage.refresh(); break
       case 'marketRefresh': await this.market.refresh(); break
       case 'marketMinutes':

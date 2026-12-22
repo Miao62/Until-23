@@ -1,8 +1,11 @@
+import { addParts, collectInsights, weekMs, type Parts, type Sample, type InsightData } from './tokenInsights'
+
 export type TokenSource = 'agy' | 'codex'
 export type TokenSourceFilter = 'all' | TokenSource
 export type UsageRangePreset = '7d' | '30d' | 'year' | 'all'
 
 export interface DailyBreakdown {
+  priced?: Record<string,Parts>
   total: number
   cached: number
   freshInput: number
@@ -15,6 +18,8 @@ export interface DailyBreakdown {
 }
 
 export interface SessionLedgerEntry {
+  meter?: Sample[]
+  cursor?: {size:number;created:number;tail:string;counts:number[]}
   key: string // `${source}:${id}`
   id: string
   source: TokenSource
@@ -70,6 +75,7 @@ export interface DailyUsageRecord {
 }
 
 export interface TokenUsageState {
+  insights?: InsightData
   busy: boolean
   updatedAt: number
   error: string
@@ -350,7 +356,11 @@ export function parseAgyStepMetadata(buf: Uint8Array): ParsedAgyStepMeta {
 
 // ---------- Codex Rollout JSONL Delta Parser ----------
 
+type WindowStamp={window_minutes?:number;resets_at?:number}
+
 export interface ParsedCodexRollout {
+  meter: Sample[]
+  counts: number[]
   model: string
   totalTokens: number
   cachedInput: number
@@ -375,21 +385,18 @@ export function emptyDailyBreakdown(): DailyBreakdown {
   }
 }
 
-export function parseCodexRolloutJsonl(content: string, fallbackModel = 'codex', fallbackTs = Date.now()): ParsedCodexRollout {
-  let currentModel = fallbackModel
-  let prevInput = 0
-  let prevCached = 0
-  let prevOutput = 0
-  let prevReasoning = 0
-  let prevTotal = 0
-
-  let totalTokens = 0
-  let cachedInput = 0
-  let freshInput = 0
-  let reasoningOutput = 0
-  let visibleOutput = 0
-  let turns = 0
-  const daily: Record<string, DailyBreakdown> = {}
+export function parseCodexRolloutJsonl(content: string, fallbackModel = 'codex', fallbackTs = Date.now(), seed?:SessionLedgerEntry): ParsedCodexRollout {
+  let currentModel = seed?.model ?? fallbackModel
+  let [prevInput=0,prevCached=0,prevOutput=0,prevReasoning=0,prevTotal=0] = seed?.cursor?.counts ?? []
+  let totalTokens = seed?.totalTokens ?? 0
+  let cachedInput = seed?.cachedInput ?? 0
+  let freshInput = seed?.freshInput ?? 0
+  let reasoningOutput = seed?.reasoningOutput ?? 0
+  let visibleOutput = seed?.visibleOutput ?? 0
+  let turns = seed?.turns ?? 0
+  const daily: Record<string, DailyBreakdown> = seed ? structuredClone(seed.daily) : {}
+  const cutoff=Date.now()-weekMs-86400000
+  const meter:Sample[]=seed?.meter?.filter(row=>row[0]>=cutoff) ?? []
 
   const lines = content.split(/\r?\n/)
   for (let i = 0; i < lines.length; i++) {
@@ -473,9 +480,18 @@ export function parseCodexRolloutJsonl(content: string, fallbackModel = 'codex',
     bucket.turns += 1
     bucket.models[currentModel] = (bucket.models[currentModel] || 0) + dTotal
     bucket.hourly[hr] += dTotal
+    addParts(bucket.priced ??= {},currentModel,dFresh,dCachedClamped,dOutput)
+    if(Number.isFinite(ts) && ms>=cutoff){
+      const rl = payload.rate_limits as {limit_id?:string;primary?:WindowStamp;secondary?:WindowStamp}|undefined
+      const week = rl && (!rl.limit_id || rl.limit_id==='codex') ?
+        [rl.primary,rl.secondary].find(w=>w?.window_minutes===10080) : undefined
+      const reset=Number(week?.resets_at)*1000
+      meter.push([ms,currentModel,dTotal,dFresh,dCachedClamped,dOutput,Number.isFinite(reset)?reset:0])
+    }
   }
 
   return {
+    meter, counts:[prevInput,prevCached,prevOutput,prevReasoning,prevTotal],
     model: currentModel,
     totalTokens,
     cachedInput,
@@ -646,6 +662,7 @@ export function aggregateLedger(entries: SessionLedgerEntry[], now = Date.now())
   return {
     busy: false,
     updatedAt: now,
+    insights: collectInsights(entries,now),
     error: '',
     lifetime: {
       all: buildLifetime('all'),
@@ -789,6 +806,7 @@ export function formatModelLabel(raw: string): string {
     'claude-opus-5-5-high': 'Claude Opus 5.5 (High)',
     'claude-opus-5-5-medium': 'Claude Opus 5.5 (Med)',
     'claude-opus-5-5': 'Claude Opus 5.5',
+    'gpt-6.3-astra': 'GPT-6.3 Astra',
     'gpt-6.2-astra': 'GPT-6.2 Astra',
     'gpt-6-astra': 'GPT-6 Astra',
     'gpt-6.2-sol': 'GPT-6.2 Sol',

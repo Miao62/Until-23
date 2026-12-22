@@ -1,10 +1,11 @@
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
-import { ArrowDownRight, ArrowUpRight, Check, ChevronRight, Eye, EyeOff, PencilLine, Plus, Radio, Trash2, X } from 'lucide-react'
+import { ArrowDownRight, ArrowUpRight, Check, ChevronRight, Eye, EyeOff, MoonStar, Sunrise, Sunset, PencilLine, Plus, Radio, Trash2, X } from 'lucide-react'
 import { currencySign } from '../shared/portfolio'
 import { exampleBook, intraday, PAPER_LIMIT, validateAccount, valuation, type History, type PaperAccount, type Point, type Tape } from '../shared/paperAccount'
 import type { PortfolioCurrency, PortfolioState } from '../shared/studio'
 import './paper.css'
 
+const sessionLabels = {overnight:'夜盘', pre:'盘前', regular:'盘中', post:'盘后', closed:'休市'}
 const currencies = ['USD','CNY','HKD'] as const
 const number = new Intl.NumberFormat('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
 const quoteFormat = new Intl.NumberFormat('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 4 })
@@ -72,10 +73,12 @@ function MiniLine({ data, change }: { data: Point[]; change?: number }) {
     </svg>
 }
 
-function ValueLine({ data, base, hide, rising }: {data: Point[]; base: PortfolioCurrency; hide: boolean; rising: number}) {
+function ValueLine({ data, base, hide, rising, active, awaiting }: {active: boolean; awaiting?:string; data: Point[]; base: PortfolioCurrency; hide: boolean; rising: number}) {
   const [hover, setHover] = useState<number>()
   const last = data.at(-1)
-  if (!last) return <div className="paper-plot paper-wait">等待完整报价</div>
+  if (!last) return <div className="paper-plot paper-wait">
+    {awaiting ? <span className="paper-await">等待{awaiting}首笔报价</span> : '等待完整报价'}
+  </div>
   const { path, x, y } = shape(data,600,150)
   const idx = hover == null ? data.length - 1 : Math.round(hover * (data.length - 1))
   const p = data[idx], left = x(idx) / 6
@@ -98,7 +101,7 @@ function ValueLine({ data, base, hide, rising }: {data: Point[]; base: Portfolio
         <div className="paper-tooltip" style={{left:'clamp(0px, calc('+left+'% - 70px), 100% - 140px)'}}>
           {time.format(p.time)}{!hide && <b>{money(p.value,base)}</b>}
         </div></>}
-      <b className={'paper-point'+(hover == null ? ' alive' : '')} style={coords}/>
+      <b className={'paper-point'+(hover == null && active ? ' alive' : '')} style={coords}/>
     </div>
     <div className="paper-axis">{data.length > 1 && <span>{time.format(data[0].time)}</span>}
       {data.length > 8 && <span>{time.format(data[Math.floor(data.length/2)].time)}</span>}
@@ -192,10 +195,11 @@ function preview(now: number): Tape {
 
 type Frame = { tape?: Tape; samples: History; history: History; offline?: boolean }
 function appendFrame(frame: Frame, tape: Tape): Frame {
-  if (tape.received === frame.tape?.received && !tape.open && !tape.missing.length) return frame
+  if (tape.received === frame.tape?.received && !tape.open && !frame.tape?.open && !tape.missing.length && !frame.offline) return frame
   const samples = {...frame.samples}
-  if (tape.received && !tape.missing.length) {
-    for (const q of Object.values(tape.quotes)) {
+  const quotes = Object.values(tape.quotes)
+  if (tape.received && !tape.missing.length && (tape.waiting?.length ?? 0) < quotes.length) {
+    for (const q of quotes) {
       const prev = samples[q.symbol] ?? []
       const point = {time:tape.received,value:q.price}
       const gap = tape.received - (prev.at(-1)?.time ?? 0)
@@ -225,22 +229,26 @@ function usePrices(demo: boolean) {
         if (!demo) window.until.paperStop()
         return
       }
-      let pending = false, nextHistory = 0
+      let pending = false, nextHistory = 0, historyId = 0, session: Tape['session']
       const run = async () => {
         if (pending || token !== generation || document.hidden) return
         pending = true
         if (!demo && Date.now() >= nextHistory) {
           nextHistory = Date.now() + 60000
+          const id = ++historyId
           void window.until.paperHistory().then(history => {
-            if (token === generation && Object.keys(history).length) setFrame(f=>({...f,history}))
+            if (token === generation && id === historyId && Object.keys(history).length) setFrame(f=>({...f,history}))
           }).catch(()=>{})
         }
         try {
           const tape = demo ? preview(Date.now()) : await window.until.paperTick()
           if (generation === token) {
+            const switched = session != null && session !== tape.session
+            if (switched) ++historyId
+            session = tape.session
             if (!tape.open) nextHistory = Infinity
-            else if (!Number.isFinite(nextHistory)) nextHistory = 0
-            setFrame(f=>appendFrame(f,tape))
+            else if (switched || !Number.isFinite(nextHistory)) nextHistory = 0
+            setFrame(f=>appendFrame(switched ? {samples:{},history:{}} : f,tape))
           }
         } catch {
           if (generation === token) setFrame(f=>({...f,offline:true}))
@@ -273,8 +281,13 @@ function Dashboard({ book, example, demo, toggle, edit }: {
   const { rows,summary,factor } = v
   const recent = useMemo(()=>intraday(v,samples),[v,samples])
   const day = useMemo(()=>intraday(v,history),[v,history])
+  const session = tape?.session
+  const extended = session === 'pre' || session === 'post' || session === 'overnight'
+  const phase = session && extended ? sessionLabels[session] : ''
+  const PhaseIcon = session === 'pre' ? Sunrise : session === 'post' ? Sunset : MoonStar
+  const waiting = tape?.waiting?.length ?? 0
   const end = recent.at(-1)
-  const daily = span === '分时' && day.length > 1 && (!tape?.open || !end || Math.abs(end.time - day.at(-1)!.time) < 3600000)
+  const daily = span === '分时' && day.length > 1 && !(extended && waiting === rows.length) && (!tape?.open || !end || Math.abs(end.time - day.at(-1)!.time) < 3600000)
   const liveMinute = day.at(-1)?.time ?? 0
   const chart = daily ? (!end || !tape?.open || end.time <= liveMinute ? day
     : [...day, ...recent.filter(p=>p.time > liveMinute && p.time < end.time && p.time % 60000 < 1000),end])
@@ -283,19 +296,23 @@ function Dashboard({ book, example, demo, toggle, edit }: {
   const cached = rows.filter(r=>r.q && tape?.missing.includes(r.symbol)).length
   const times = rows.flatMap(r=>r.q?.time ? [r.q.time] : [])
   const latest = times.length ? Math.max(...times) : 0
-  const delayed = !!(latest && tape?.received && tape.open && tape.received - latest > 30000)
-  const warning = offline || delayed || missing > 0 || (base !== 'USD' && (tape?.cachedFx || !factor))
+  const maxAge = extended ? 90000 : 30000
+  const delayed = !!(latest && tape?.received && tape.open && tape.received - latest > maxAge)
+  const warning = offline || delayed || missing > 0 || waiting > 0 || (base !== 'USD' && (tape?.cachedFx || !factor))
+  const listening = extended && !offline && missing < rows.length
   const status = demo ? '虚拟报价 · 仅演示动画' : offline ? '连接中断 · 等待重试' :
     !tape ? '正在连接行情' : missing ? (missing-cached ? (missing-cached)+' 只缺报价' : '') + (cached ? ' '+cached+' 只用缓存' : '') :
-    !factor ? '等待汇率' : delayed ? '报价可能延迟' : tape.open ? '每秒刷新' : '常规时段外'
+    !factor ? '等待汇率' : waiting === rows.length ? '等待新报价' : waiting ? waiting+' 只待更新' :
+    delayed ? '报价可能延迟' : extended ? '每秒检查' : tape.open ? '每秒刷新' : '休市'
   const staleDate = latest && Math.abs(Date.now() - latest) > 24*3600_000
   const sources = [...new Set(rows.map(r=>r.q?.source).filter(Boolean))].join(' / ')
   const n = summary?.day ?? 0
   const baseText = factor == null ? '暂无汇率' : '1 USD ≈ ' + factor.toFixed(4) + ' ' + base
-  return <div className="paper-book">
+  return <div className="paper-book" data-session={session} data-listening={listening || undefined}>
     <section className="paper-hero" aria-label="模拟持仓市值">
       <div className="paper-hero-top">
         <div className="paper-meta">
+          {phase && <span className="paper-phase"><PhaseIcon size={14} aria-hidden="true"/>{phase}</span>}
           <span className={'paper-state'+(demo || warning ? ' warn' : tape?.open ? ' ready' : '')}><i/>{status}</span>
           {example && !demo && <span className="paper-example">示例持仓</span>}
           {latest > 0 && <time title={'最新一笔报价 · '+new Date(latest).toLocaleString()}>报价 {staleDate ? new Date(latest).toLocaleDateString('zh-CN',{month:'numeric',day:'numeric'})+' ' : ''}{time.format(latest)}</time>}
@@ -313,7 +330,9 @@ function Dashboard({ book, example, demo, toggle, edit }: {
       </div>
       <div className="paper-hero-content">
         <div className="paper-account">
-          <div className="paper-title">持仓总市值 <small>{base}</small></div>
+          <div className="paper-title">持仓总市值 <small>{base}</small>
+            {listening && <span className="paper-signal" title="正在监听行情，价格变化时更新市值" aria-hidden="true"><i/><i/><i/><i/><i/></span>}
+          </div>
           {summary && !hide ? <Balance key={base} value={summary.total} base={base}/> :
             <div className="paper-balance">{hide ? '••••••' : '—'}</div>}
           <div className="paper-profit" style={ink(n)}>
@@ -321,7 +340,7 @@ function Dashboard({ book, example, demo, toggle, edit }: {
             {hide ? '••••••' : summary ? <b>{money(n,base,true)}</b> : '—'}
             {summary && !hide && <span>{percent(summary.dayPct)}</span>}<small>今日</small>
           </div>
-          <div className="paper-help">{base === 'USD' ? (demo ? '动画演示 · 虚拟价格' : missing ? '部分报价暂不可用' : '美股 · 按最新报价估值') :
+          <div className="paper-help">{base === 'USD' ? (demo ? '动画演示 · 虚拟价格' : missing ? '部分报价暂不可用' : waiting ? '未更新的股票沿用上次报价' : phase ? phase + ' · 按最新报价估值' : '美股 · 按最新报价估值') :
             (demo ? '示例汇率 · ' : tape?.cachedFx ? '汇率缓存 · ' : '') + baseText}</div>
         </div>
         <div className="paper-chart">
@@ -332,7 +351,8 @@ function Dashboard({ book, example, demo, toggle, edit }: {
                 onClick={()=>setSpan(option)}>{option}</button>)}
             </div>
           </div>
-          <ValueLine data={chart} rising={daily ? n : (chart.at(-1)?.value ?? 0)-(chart[0]?.value ?? 0)} base={base} hide={hide}/>
+          <ValueLine awaiting={listening && waiting === rows.length ? phase : undefined}
+            active={!!tape?.open && !offline && !missing && waiting < rows.length} data={chart} rising={daily ? n : (chart.at(-1)?.value ?? 0)-(chart[0]?.value ?? 0)} base={base} hide={hide}/>
         </div>
       </div>
     </section>
@@ -349,10 +369,12 @@ function Dashboard({ book, example, demo, toggle, edit }: {
       {rows.map((row,i)=>{
         const {q,symbol,value,change} = row
         const stale = tape?.missing.includes(symbol)
-        const alert = stale ? (q ? '缓存' : '暂无报价') : q && q.time && tape?.open && tape.received-q.time>30000 ? '延迟' : ''
+        const alert = stale ? (q ? '缓存' : '暂无报价') :
+          tape?.waiting?.includes(symbol) ? (q?.period === 'regular' ? '收盘价' : '上次') :
+          q && q.time && tape?.open && tape.received-q.time>maxAge ? '延迟' : ''
         const series = samples[symbol] ?? []
         const trail = daily && history[symbol]?.length
-          ? [...history[symbol],...series.slice(-1)] : series.slice(span === '1 分' ? -60 : -300)
+          ? [...history[symbol],...series.slice(-1)] : series.filter(p=>p.time > (end?.time ?? 0) - (span === '1 分' ? 60000 : 300000))
         return <button className="paper-row paper-position" key={symbol} disabled={demo} onClick={()=>edit(i)}
           title={q ? [q.name,q.source,q.time ? new Date(q.time).toLocaleString() : '', alert].filter(Boolean).join(' · ') : symbol}>
           <span className="paper-stock">

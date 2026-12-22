@@ -11,6 +11,64 @@ import {
   parseCodexAuthMeta,
   sortCodexProfiles
 } from '../src/shared/codexAccounts'
+import { formatCodexPlan, parseCodex, resolveCodexPlan } from '../src/shared/parsers'
+import { summary } from '../src/shared/studio'
+
+test('Pro 100 无独立 5h 时按五个窗口计数，Plus 缺读和真实 5h 仍按六个窗口', () => {
+  const limit={percent:60,disabled:false}, pair={five:limit,week:limit}
+  const pro={plan:'Pro 100',week:limit}
+  const count=(row:typeof pro & {five?:typeof limit,error?:string})=>{
+    const r=summary([pair,pair,row],Date.now())
+    return [r.count,r.expected]
+  }
+  assert.deepEqual(count(pro),[5,5])
+  assert.deepEqual(count({...pro,error:'offline'}),[4,5])
+  assert.deepEqual(count({...pro,plan:'Plus'}),[5,6])
+  assert.deepEqual(count({...pro,five:limit}),[6,6])
+})
+
+test('Pro 100 兼容旧缓存和两种额度字段，保留明确套餐，不从窗口数猜档位', () => {
+  for (const plan of ['prolite','Prolite','pro_lite','pro-lite','pro100','Pro 100']) {
+    assert.equal(formatCodexPlan(plan), 'Pro 100')
+  }
+  const week={usedPercent:35,windowDurationMins:10080,resetsAt:1893456000}
+  const row=parseCodex({rateLimitsByLimitId:{codex:{primary:week,planType:'prolite'}}})
+  assert.equal(row.plan,'Pro 100')
+  assert.equal(row.week?.percent,65)
+  assert.equal(row.five,undefined)
+  assert.equal(parseCodex({rateLimits:{secondary:week,plan_type:'plus'}}).plan,'Plus')
+  assert.equal(parseCodex({rateLimits:{primary:week}}).plan,undefined)
+  assert.equal(parseCodex({rateLimitsByLimitId:{codex:{primary:week}},rateLimits:{planType:'prolite'}}).plan,'Pro 100')
+  assert.equal(resolveCodexPlan('pro','prolite'),'Pro 100')
+  assert.equal(resolveCodexPlan('prolite','plus'),'Pro 100')
+  assert.equal(resolveCodexPlan('plus','prolite'),'Plus')
+  assert.equal(resolveCodexPlan('unknown','Prolite'),'Pro 100')
+  assert.equal(formatCodexPlan('pro'),'Pro')
+  assert.equal(formatCodexPlan('self_serve_business_prolite'),undefined)
+  assert.equal(formatCodexPlan('someone@example.com'),undefined)
+})
+
+test('旧登录信息只在同一账号内补充 Pro 100，切换时套餐跟随余量', () => {
+  const sample=(id:string)=>makeJwt({'https://api.openai.com/auth':{
+    chatgpt_account_id:id,chatgpt_plan_type:'prolite'
+  }})
+  const readMeta=(id:string)=>parseCodexAuthMeta(JSON.stringify({tokens:{
+    id_token:makeJwt({'https://api.openai.com/auth':{chatgpt_account_id:'one'}}),
+    access_token:sample(id)
+  }}))
+  assert.equal(readMeta('one')?.plan,'Pro 100')
+  assert.equal(readMeta('two')?.plan,undefined)
+  const state=emptyCodexAccountsState()
+  state.accounts=['Pro 100','Plus'].map((plan,i)=>({
+    id:String(i),plan,active:i===0,email:'',displayName:'',week:{disabled:false,percent:65-i}
+  }))
+  for(const id of ['0','1']){
+    state.activeId=id
+    state.accounts.reverse()
+    const current=activeCodexReading(state)
+    assert.deepEqual([current.plan,current.week?.percent],id==='0'?['Pro 100',65]:['Plus',64])
+  }
+})
 
 test('当前账号五小时和周额度使用同一份读数，排序变化不影响选择', () => {
   const state = emptyCodexAccountsState()

@@ -4,7 +4,11 @@ import type { PortfolioCurrency } from './studio'
 export interface Position { symbol: string; shares: number }
 export interface PaperAccount { positions: Position[] }
 export type Rates = { usdCny?: number; hkdCny?: number }
+export type PaperSession = 'overnight' | 'pre' | 'regular' | 'post' | 'closed'
 export interface Print {
+  // Price of the latest completed regular session, for the next trading date.
+  close?: number
+  period?: Exclude<PaperSession, 'closed'>
   symbol: string
   name: string
   price: number
@@ -16,6 +20,8 @@ export interface Tape {
   quotes: Record<string, Print>
   rates: Rates
   received: number
+  session?: PaperSession
+  waiting?: string[]
   open: boolean
   missing: string[]
   cachedFx?: boolean
@@ -101,11 +107,40 @@ export function intraday(v: Valuation, history: History) {
   return points
 }
 
-const eastern = new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', weekday: 'short', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' })
+const eastern = new Intl.DateTimeFormat('en-US', {
+  timeZone: 'America/New_York', year:'numeric', month:'2-digit', day:'2-digit',
+  hour:'2-digit', minute:'2-digit', hourCycle:'h23'
+})
+// Nasdaq's published calendar. After 21:00 ET, check the NEXT trade date,
+// including Sunday night and the night before a market holiday.
+const holidays = new Set([
+  '2026-01-01','2026-01-19','2026-02-16','2026-04-03','2026-05-25',
+  '2026-06-19','2026-07-03','2026-09-07','2026-11-26','2026-12-25',
+  '2027-01-01','2027-01-18','2027-02-15','2027-03-26','2027-05-31',
+  '2027-06-18','2027-07-05','2027-09-06','2027-11-25','2027-12-24'
+])
+const earlyClose = new Set(['2026-11-27','2026-12-24','2027-11-26'])
+
+export function paperWindow(now: number): { session: PaperSession; start: number } {
+  const parts = Object.fromEntries(eastern.formatToParts(now).map(p=>[p.type,Number(p.value)]))
+  const minutes = parts.hour * 60 + parts.minute
+  const nextDate = minutes >= 21*60
+  const date = new Date(Date.UTC(parts.year,parts.month-1,parts.day + Number(nextDate)))
+  const key = date.toISOString().slice(0,10)
+  const closed = {session:'closed',start:0} as const
+  if (date.getUTCDay() % 6 === 0 || holidays.has(key)) return closed
+  const start = (min: number) => (Math.floor(now/60000) - minutes + min)*60000
+  if (nextDate || minutes < 235) {
+    return {session:'overnight',start:start(nextDate ? 21*60 : -180)}
+  }
+  if (minutes < 240) return closed // Nasdaq 03:55–04:00 handover
+  if (minutes < 570) return {session:'pre',start:start(240)}
+  const end = earlyClose.has(key) ? 780 : 960
+  if (minutes < end) return {session:'regular',start:start(570)}
+  if (minutes < end+240) return {session:'post',start:start(end)}
+  return closed
+}
 
 export function sessionOpen(now: number) {
-  const parts = eastern.formatToParts(now)
-  if (parts.some(p => p.type === 'weekday' && ['Sun', 'Sat'].includes(p.value))) return false
-  const min = Number(parts.find(p => p.type === 'hour')?.value) * 60 + Number(parts.find(p => p.type === 'minute')?.value)
-  return min >= 570 && min < 960
+  return paperWindow(now).session === 'regular'
 }

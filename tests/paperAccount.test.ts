@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { exampleBook, intraday, sessionOpen, stock, validateAccount, valuation, type Tape } from '../src/shared/paperAccount'
+import { exampleBook, intraday, paperWindow, sessionOpen, stock, validateAccount, valuation, type Tape } from '../src/shared/paperAccount'
 import { PaperService, parseTape } from '../electron/services/paperService'
 import { readPrice } from '../electron/services/paperStream'
 
@@ -66,7 +66,7 @@ test('分时市值只合并同一分钟的价格，不拼接错位或缺报的�
   assert.deepEqual(intraday(v,{AAPL:h.AAPL}),[])
 })
 
-test('美股盘中跟随纽约时区的夏令时，周末和收盘后不保持秒级连接',()=>{
+test('常规交易时段按纽约夏令时切换，周末及收盘后不算盘中',()=>{
   for(const [time,ok] of [['2026-12-21T14:29Z',false],['2026-12-21T14:30Z',true],['2026-12-21T21:00Z',false],
     ['2026-07-06T13:30Z',true],['2026-07-06T20:00Z',false],['2026-12-20T19:00Z',false]] as const) {
     assert.equal(sessionOpen(Date.parse(time)),ok)
@@ -175,4 +175,125 @@ test('持仓文件损坏时保留原文件，避免静默覆盖',t=>{
   writeFileSync(file,'invalid')
   assert.throws(()=>new PaperService(path,async()=>'').read(),/原文件/)
   assert.equal(readFileSync(file,'utf8'),'invalid')
+})
+
+test('延时段沿用纽约交易日，跨周末、夏令时、维护间隔与提前收市',()=>{
+  const cases = [
+    ['2026-12-21T01:59Z','closed'], ['2026-12-21T02:00Z','overnight'],
+    ['2026-12-21T08:54Z','overnight'],['2026-12-21T08:55Z','closed'],
+    ['2026-12-21T09:00Z','pre'],['2026-12-21T14:29Z','pre'],
+    ['2026-12-21T14:30Z','regular'],['2026-12-21T21:00Z','post'],
+    ['2026-12-22T00:59Z','post'],['2026-12-22T01:00Z','closed'],
+    ['2026-12-22T02:00Z','overnight'],['2026-12-22T06:00Z','overnight'],
+    ['2026-12-24T18:00Z','post'],['2026-12-24T22:00Z','closed'],
+    ['2026-12-25T02:00Z','closed'],['2026-12-25T15:00Z','closed'],
+    ['2026-12-19T02:00Z','closed'],['2026-12-20T09:00Z','closed'],
+    ['2027-03-15T01:00Z','overnight'],['2027-03-15T08:00Z','pre'],
+    ['2027-03-15T13:30Z','regular'],['2027-03-15T20:00Z','post'],
+    ['2027-07-05T01:00Z','closed'],['2027-07-06T01:00Z','overnight']
+  ]
+  for (const [stamp,want] of cases) assert.equal(paperWindow(Date.parse(stamp)).session,want,stamp)
+  assert.equal(paperWindow(Date.parse('2026-12-22T06:12:40Z')).start,Date.parse('2026-12-22T02:00Z'))
+})
+
+function extendedLine(price=123, stamp='Dec 22 07:56AM EST', envelope='2026-12-22 20:56:23', closeAt='Dec 21 04:00PM EST'){
+  const fields = sina('AAPL',120,112,envelope).split('"')[1].split(',')
+  fields[21]=String(price); fields[24]=stamp; fields[25]=closeAt
+  return 'var hq_str_gb_aapl="'+fields.join(',')+'";'
+}
+const preAt = Date.parse('2026-12-22T12:56:30Z')
+const one = {positions:[positions[0]]}
+test('盘前、夜盘使用上次收盘作为基准，盘后保留全天涨跌，旧报价不冒充新成交',()=>{
+  const parse = (line:string,at=preAt)=>parseTape(line,[stock('AAPL')],'新浪',at).quotes.AAPL
+  const pre=parse(extendedLine())
+  assert.deepEqual([pre.price,pre.prev,pre.time,pre.period],[123,120,preAt-7000,'pre'])
+  const post=parse(extendedLine(118,'Dec 21 05:10PM EST'),Date.parse('2026-12-21T22:11Z'))
+  assert.deepEqual([post.price,post.prev,post.period,post.time],[118,112,'post',Date.parse('2026-12-21T22:10Z')])
+  const night=parse(extendedLine(119,'Dec 21 10:00PM EST'),Date.parse('2026-12-22T03:01Z'))
+  assert.deepEqual([night.price,night.prev,night.period],[119,120,'overnight'])
+  const summer=parse(extendedLine(98,'Jul 6 07:56AM EDT','2027-07-06 19:56:10','Jul 2 04:00PM EDT'),Date.parse('2027-07-06T11:56:12Z'))
+  assert.equal(summer.time,Date.parse('2027-07-06T11:56:10Z'))
+  const jan=parse(extendedLine(88,'Jan 4 05:00AM EST','2027-01-04 18:00:02','Dec 31 04:00PM EST'),Date.parse('2027-01-04T10:01Z'))
+  assert.equal(jan.price,88)
+  for(const line of [extendedLine(NaN),extendedLine(-1),extendedLine(123,'bad'),extendedLine(100,'Dec 21 03:46PM EST'),extendedLine(125,'Dec 22 08:01AM EST')]){
+    const fallback=parse(line)
+    assert.deepEqual([fallback.price,fallback.prev,fallback.time,fallback.period],[120,120,Date.parse('2026-12-21T21:00Z'),'regular'])
+  }
+})
+
+function streamMessage(time:number,session:number) {
+  const header=Buffer.from([10,4,65,65,80,76,21,0,0,0,0,24])
+  header.writeFloatLE(122,7)
+  const parts:number[]=[]
+  let n=time*2
+  while(n>=128){parts.push((n%128)+128);n=Math.floor(n/128)}
+  parts.push(n,48,8,56,session,101,0,0,0,64)
+  return JSON.stringify({type:'pricing',message:Buffer.concat([header,Buffer.from(parts)]).toString('base64')})
+}
+test('推送按行情时间和时段双重校验，拒收跨场次、休市和非法标识',()=>{
+  for(const [at,code] of [[preAt,0],[Date.parse('2026-12-21T22:10Z'),2],[Date.parse('2026-12-22T03:01Z'),3]] as const){
+    const q=readPrice(streamMessage(at,code),at)
+    assert.deepEqual([q?.price,q?.prev,q?.time],[122,120,at])
+    for(const bad of [1,4,127]) assert.equal(readPrice(streamMessage(at,bad),at),undefined)
+  }
+  const start=Date.parse('2026-12-21T21:00Z')
+  assert.equal(readPrice(streamMessage(start-1000,2),start),undefined)
+  const paused=Date.parse('2026-12-22T01:04Z')
+  assert.equal(readPrice(streamMessage(paused,3),paused),undefined)
+})
+
+test('慢行情持续监听，新成交优先，空白间隔只保留真实价格和时间，切换休市关闭推送',async t=>{
+  let polls=0, watching=0, stopped=0
+  const svc=new PaperService(dir(t),async()=>{polls++;return extendedLine()},{
+    watch:()=>{watching++},stop:()=>{stopped++},
+    latest:(id,time)=>time===preAt+1000 ? {id,price:125,prev:120,time}:undefined
+  })
+  svc.save(one);stopped=0
+  assert.equal((await svc.tick(preAt)).quotes.AAPL.price,123)
+  for(let i=1;i<=6;i++){
+    const q=await svc.tick(preAt+i*1000)
+    assert.equal(q.quotes.AAPL.price,125)
+    assert.equal(q.quotes.AAPL.time,preAt+1000)
+    assert.deepEqual(q.missing,[])
+    assert.deepEqual(q.waiting,[])
+  }
+  assert.equal(watching,7)
+  assert.equal(polls,2)
+  const pause=await svc.tick(Date.parse('2026-12-23T01:20Z'))
+  assert.equal(pause.open,false)
+  assert.equal(stopped,1)
+  svc.stop()
+})
+
+test('夜盘无本场报价时标注等待，收到夜盘成交立刻更新，不用旧分钟线填充',async t=>{
+  const at=Date.parse('2026-12-22T03:01Z')
+  const svc=new PaperService(dir(t),async()=>extendedLine(122,'Dec 21 05:00PM EST'),{
+    watch:()=>{},stop:()=>{},latest:(id,time)=>time===at+2000 ? {id,time,price:124,prev:120}:undefined
+  })
+  svc.save(one)
+  const before=await svc.tick(at)
+  assert.equal(before.session,'overnight')
+  assert.deepEqual(before.waiting,['AAPL'])
+  assert.equal(before.quotes.AAPL.time,Date.parse('2026-12-21T22:00Z'))
+  const current=await svc.tick(at+2000)
+  assert.deepEqual(current.waiting,[])
+  assert.equal(current.quotes.AAPL.price,124)
+  assert.equal(valuation(one,current,'USD').summary?.day,5)
+  svc.stop()
+})
+
+test('盘前分钟数据可补报，旧时段价格及未来数据不能覆盖新成交',async t=>{
+  const svc=new PaperService(dir(t),async url=>{
+    if(!url.includes('finance.yahoo'))return extendedLine(0)
+    assert.match(url,/includePrePost=true/)
+    const prices=[121,999]
+    return JSON.stringify({chart:{result:[{meta:{symbol:'AAPL',regularMarketPrice:120,previousClose:112},
+      timestamp:[preAt/1000-30,preAt/1000+3600],indicators:{quote:[{open:prices,high:prices,low:prices,close:prices}]}}]}})
+  })
+  svc.save(one)
+  const history=await svc.history(preAt)
+  assert.equal(history.AAPL.length,1)
+  const quote=(await svc.tick(preAt)).quotes.AAPL
+  assert.deepEqual([quote.source,quote.price,quote.prev,quote.time],['Yahoo',121,120,preAt-30000])
+  svc.stop()
 })

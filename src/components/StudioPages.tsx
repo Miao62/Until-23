@@ -3,9 +3,11 @@ import { motion } from 'framer-motion'
 import { Activity, ArrowDownToLine, ArrowUpRight, Clipboard, Copy, ExternalLink, FolderOpen, GitBranch, GitCommitHorizontal, Globe2, LoaderCircle, MessageCircle, Pause, Play, Plus, RefreshCw, Send, ShieldCheck, Square, Terminal, Trash2, UploadCloud } from 'lucide-react'
 import { quotaBrands } from '../shared/brands'
 import { formatAccountReset, type CodexAccountReading } from '../shared/codexAccounts'
-import { members, percent, summary, usable, type Command, type Limit, type Studio, type Member, type Message } from '../shared/studio'
+import { formatCodexPlan } from '../shared/parsers'
+import { codexWeeklyOnly, members, percent, summary, usable, type Command, type Limit, type Studio, type Member, type Message } from '../shared/studio'
 import type { TokenSourceFilter } from '../shared/tokenUsage'
 import { duration } from '../shared/time'
+import { TokenAchievements } from './TokenAchievements'
 import { TokenUsageView } from './TokenUsageView'
 import { QuotaIntroOverlay } from './QuotaIntroOverlay'
 
@@ -68,7 +70,7 @@ function prefersReducedMotion(): boolean {
 
 export const QuotaPage = memo(function QuotaPage({ studio: s, send }: { studio: Studio; send: Dispatch }) {
   const now = useSecondClock()
-  const [subMode, setSubModeState] = useState<'live' | 'usage'>('live')
+  const [subMode, setSubModeState] = useState<'live' | 'usage' | 'achievements'>('live')
   const [usageSource, setUsageSourceState] = useState<TokenSourceFilter>(savedUsageSource)
   const [sourceRollTick, setSourceRollTick] = useState(0)
   const openingEnabled = s.config.openingAnimations !== false
@@ -95,14 +97,31 @@ export const QuotaPage = memo(function QuotaPage({ studio: s, send }: { studio: 
     setIntroKey(k => k + 1)
   }
 
-  const setSubMode = (next: 'live' | 'usage') => {
+  const setSubMode = (next: 'live' | 'usage' | 'achievements') => {
     if (next === subMode) {
       if (next === 'live' && !introActive) replayIntro()
       return
     }
     setSubModeState(next)
+    if(pageRef.current)pageRef.current.scrollTop=0
     if (next === 'usage' && !s.usage.busy && Date.now() - s.usage.updatedAt > 60_000) void send({ type: 'usageRefresh' })
   }
+  useEffect(()=>{
+    if(subMode!=='achievements')return
+    let active=true, timer:number|undefined
+    const pulse=()=>{
+      if(!active || document.hidden)return
+      void send({type:'usagePulse'})
+    }
+    const reset=()=>{
+      window.clearInterval(timer)
+      if(!document.hidden){pulse();timer=window.setInterval(pulse,2500)}
+    }
+    reset()
+    document.addEventListener('visibilitychange',reset)
+    return ()=>{active=false;window.clearInterval(timer);document.removeEventListener('visibilitychange',reset)}
+  },[subMode,send])
+
   const setUsageSource = (next: TokenSourceFilter) => {
     if (next === usageSource) return
     savedUsageSource = next
@@ -116,7 +135,7 @@ export const QuotaPage = memo(function QuotaPage({ studio: s, send }: { studio: 
   const ca = s.codexAccounts
   const syncTime = u.updatedAt ? new Date(u.updatedAt).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' }) : ''
 
-  return <div ref={pageRef} className={'page quota-page' + (subMode === 'usage' ? ' is-usage-mode' : '') + (introActive ? ' is-quota-intro' : '')}>
+  return <div ref={pageRef} className={'page quota-page' + (subMode !== 'live' ? ' is-usage-mode' : '') + (subMode === 'achievements' ? ' is-achievements' : '') + (introActive ? ' is-quota-intro' : '')}>
     {introActive && (
       <QuotaIntroOverlay
         key={introKey}
@@ -128,13 +147,14 @@ export const QuotaPage = memo(function QuotaPage({ studio: s, send }: { studio: 
     <div className="page-head">
       <div className="mkt-head-left">
         <div>
-          <p className="eyebrow">{subMode === 'live' ? 'QUOTA WATCH' : 'TOKEN OBSERVATORY'}</p>
-          <h1>{subMode === 'live' ? '模型余量' : '用量统计'}</h1>
+          <p className="eyebrow">{subMode === 'live' ? 'QUOTA WATCH' : subMode === 'usage' ? 'TOKEN OBSERVATORY' : 'TOKEN MILESTONES'}</p>
+          <h1>{subMode === 'live' ? '模型余量' : subMode === 'usage' ? '用量统计' : '用量成就'}</h1>
         </div>
         <div className="mkt-mode-switch" role="tablist" aria-label="额度视图切换">
           {([
             { id: 'live', label: '实时余量' },
-            { id: 'usage', label: '用量统计' }
+            { id: 'usage', label: '用量统计' },
+            { id: 'achievements', label: '用量成就' }
           ] as const).map(item => (
             <button
               key={item.id}
@@ -182,28 +202,30 @@ export const QuotaPage = memo(function QuotaPage({ studio: s, send }: { studio: 
           </div>
           <button
             className="usage-sync-link"
-            disabled={u.busy}
-            onClick={() => void send({ type: 'usageRefresh' })}
-            title="立即重新扫描本机 Antigravity 与 Codex 日志"
+            disabled={u.busy || (subMode==='achievements' && q.busy)}
+            onClick={() => {void send({ type:'usageRefresh' }); if(subMode==='achievements')void send({type:'refresh'})}}
+            title={subMode==='achievements'?'刷新本机用量与周额度':'立即重新扫描本机 Antigravity 与 Codex 日志'}
           >
-            <span>{u.busy ? '同步中' : syncTime ? `同步于 ${syncTime}` : '立即同步'}</span>
+            <span>{u.busy || (subMode==='achievements' && q.busy) ? '同步中' : subMode==='achievements' ? '刷新' : syncTime ? `同步于 ${syncTime}` : '立即同步'}</span>
             <RefreshCw size={11} className={u.busy ? 'spin' : ''} />
           </button>
         </div>
       )}
     </div>
 
-    {subMode === 'usage' ? (
+    {subMode === 'achievements' ? (
+      <TokenAchievements usage={u} quota={q} accounts={ca} source={usageSource} now={now} brands={brandAvatarUris} />
+    ) : subMode === 'usage' ? (
       <TokenUsageView usage={u} source={usageSource} sourceRollTick={sourceRollTick} />
     ) : (
       <>
         <motion.section className={'quota-hero' + (lowWarn ? ' is-warn' : '') + (q.busy ? ' is-busy' : '')} initial={{ opacity: 0, y: 6 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.22, ease: EASE_OUT }}>
           <div><span className="hero-kicker"><Activity size={14} />额度总览</span><h2>{total.label}</h2></div>
-          <div className="hero-count"><small>已同步窗口</small><b>{total.count}<em> / 6</em></b></div>
+          <div className="hero-count"><small>已同步窗口</small><b>{total.count}<em> / {total.expected}</em></b></div>
         </motion.section>
         <div className="quota-grid">{members.map((m, i) => {
           const r = q.rows[i], brand = quotaBrands[m.brand]
-          const subLabel = ['Antigravity', 'Antigravity · 共享组', 'Codex'][i]
+          const subLabel = ['Antigravity', 'Antigravity · 共享组', ['Codex',formatCodexPlan(r.plan)].filter(Boolean).join(' · ')][i]
           return <motion.section
             className={'quota-card brand-' + m.brand}
             key={m.alias}
@@ -219,7 +241,7 @@ export const QuotaPage = memo(function QuotaPage({ studio: s, send }: { studio: 
                 <p>{subLabel}</p>
               </div>
             </header>
-            <Metric empty={r.at ? undefined : r.error ? '暂无读数' : '等待读取'} label="5 小时剩余" limit={r.five} now={now} />
+            <Metric empty={i===2 && codexWeeklyOnly(r) ? '与 ChatGPT 共享周额度，无单独 5 小时限制' : r.at ? undefined : r.error ? '暂无读数' : '等待读取'} label="5 小时剩余" limit={r.five} now={now} />
             <Metric empty={r.at ? undefined : r.error ? '暂无读数' : '等待读取'} label="周额度剩余" limit={r.week} now={now} />
             <footer title={r.error || '客户端连接状态'}>
               <Mark color={r.error ? 'warning' : r.at ? 'ok' : 'quiet'} />
@@ -291,7 +313,7 @@ function CodexAccountSlot({
       <div className={'codex-bar-row' + (fiveVal !== undefined && fiveVal <= 10 ? ' is-low' : '')}>
         <span>5h</span>
         <div className="codex-bar-track"><i className={fivePct > 0 ? 'has-tip' : ''} style={{ width: fivePct + '%' }} /></div>
-        <b>{percent(fiveVal)}</b>
+        <b>{codexWeeklyOnly(acc) ? '按周' : percent(fiveVal)}</b>
         <time title={acc.five?.reset ? new Date(acc.five.reset).toLocaleString() : undefined}>{fiveReset}</time>
       </div>
       <div className={'codex-bar-row' + (weekVal !== undefined && weekVal <= 10 ? ' is-low' : '')}>

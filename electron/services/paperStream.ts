@@ -1,3 +1,5 @@
+import { paperWindow } from '../../src/shared/paperAccount'
+
 // Read only the small subset of Yahoo's PricingData message used for an equity tick.
 // Bound all lengths and field reads. Unknown or malformed events never change a price.
 export function readPrice(raw: unknown, now: number) {
@@ -45,7 +47,13 @@ export function readPrice(raw: unknown, now: number) {
       }
     }
     if (offset !== data.length || !id || !Number.isSafeInteger(time) || time < now - 15000 || time > now + 5000 ||
-        kind !== 8 && kind !== 20 || session !== 1 || !Number.isFinite(price) || price <= 0 || price > 1e9) return
+        kind !== 8 && kind !== 20 || !Number.isFinite(price) || price <= 0 || price > 1e9) return
+    const { session: period, start } = paperWindow(now)
+    // An overnight feed can use the extended or adjacent pre/post flags.
+    // Never accept a delayed regular tick as a new extended-hours trade.
+    if (period === 'closed' || time < start || session < 0 || session > 3) return
+    if (period === 'regular' ? session !== 1 :
+        session === 1 || (period === 'pre' && session === 2) || (period === 'post' && session === 0)) return
     const prev = Number((price - change).toFixed(4))
     return { id, time, price: Number(price.toFixed(4)), prev: Number.isFinite(prev) && prev > 0 ? prev : undefined }
   } catch { return }
@@ -68,8 +76,9 @@ export class PaperStream {
     try { ws?.close() } catch { /* already closed */ }
   }
 
-  watch(ids: string[], now: number) {
-    if (this.ws && now - this.last > 22000) this.stop()
+  watch(ids: string[], now: number, extended = false) {
+    // Sparse prints are normal outside regular hours. Avoid reconnecting every 22s.
+    if (this.ws && now - this.last > (extended ? 180000 : 22000)) this.stop()
     clearTimeout(this.idle)
     this.idle = setTimeout(() => this.stop(), 12000)
     if (this.ws || now < this.retry || typeof WebSocket === 'undefined') return
@@ -99,8 +108,8 @@ export class PaperStream {
     } catch { /* continue polling the HTTP feed */ }
   }
 
-  latest(id: string, now: number) {
+  latest(id: string, now: number, extended = false) {
     const tick = this.active.get(id)
-    return tick && now - tick.time < 6000 ? tick : undefined
+    return tick && now - tick.time < (extended ? 15000 : 6000) ? tick : undefined
   }
 }

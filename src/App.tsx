@@ -87,7 +87,7 @@ const TodayView = memo(function TodayView({
   openingAnimations: boolean
   aiEnabled: boolean
   quotaRings: { brand: string; pct?: number }[]
-  quotaCount: number
+  quotaCount: string
   marketPulse: string
   viewSwitch: React.ReactNode
   act: (action: Action) => Promise<boolean>
@@ -224,7 +224,7 @@ const TodayView = memo(function TodayView({
               </span>
             })}
           </span>
-          <span>额度 {quotaCount}/6</span>
+          <span>额度 {quotaCount}</span>
         </button>}
       </div>
     </motion.div>
@@ -607,7 +607,7 @@ export default function App() {
     sky: moonBadge,
     market: mktSummary && mktSummary.count > 0 ? marketPulse : '',
     system: cpuBadge,
-    quota: total.count ? total.count + '/6' : '',
+    quota: total.count ? total.count + '/' + total.expected : '',
     search: '',
     drive: '',
     transfer: sharing ? '共享中' : '',
@@ -769,7 +769,7 @@ export default function App() {
                   ? <SettingsPanel settings={settings} act={act} back={() => setPrefs(false)}><StudioSettings config={studio.config} send={command} /></SettingsPanel>
                   : tab === 'today'
                     ? <TodayView
-                      settings={settings} days={days} astroLocation={studio.config.astroLocation} openingAnimations={studio.config.openingAnimations !== false} aiEnabled={studio.config.aiEnabled} quotaRings={quotaRings} quotaCount={total.count} marketPulse={marketPulse}
+                      settings={settings} days={days} astroLocation={studio.config.astroLocation} openingAnimations={studio.config.openingAnimations !== false} aiEnabled={studio.config.aiEnabled} quotaRings={quotaRings} quotaCount={total.count + '/' + total.expected} marketPulse={marketPulse}
                       viewSwitch={viewSwitch}
                       act={act} finish={finish} go={go}
                       focusTimer={focusTimer} soundPlaying={soundPlaying} soundLevels={soundLevels}

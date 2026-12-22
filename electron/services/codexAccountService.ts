@@ -24,7 +24,7 @@ import {
   type CodexAccountReading,
   type CodexAccountsState
 } from '../../src/shared/codexAccounts'
-import { parseCodex } from '../../src/shared/parsers'
+import { formatCodexPlan, parseCodex, resolveCodexPlan } from '../../src/shared/parsers'
 import type { Limit, Reading, Studio } from '../../src/shared/studio'
 import { diagnostic, run } from './process'
 import { cliEnv } from './proxyHelper'
@@ -132,7 +132,7 @@ export class CodexAccountService {
       if (Array.isArray(parsed.accounts)) {
         this.profiles = parsed.accounts.filter(p =>
           p && typeof p.id === 'string' && existsSync(this.profileAuthPath(p.id))
-        )
+        ).map(p => ({ ...p, plan: formatCodexPlan(p.plan) }))
       }
     } catch {
       this.profiles = []
@@ -205,7 +205,9 @@ export class CodexAccountService {
           existing.displayName = meta.email
         }
       }
-      if (meta.plan) existing.plan = meta.plan
+      // Keep the last live tier during polling. The new reading below can
+      // change it when the user upgrades or downgrades the same account.
+      existing.plan = existing.at ? resolveCodexPlan(existing.plan, meta.plan) : meta.plan ?? existing.plan
       if (meta.activeUntil) existing.activeUntil = meta.activeUntil
       existing.updatedAt = now
       return existing
@@ -332,15 +334,14 @@ export class CodexAccountService {
       if (!current()) return
       profile.five = result.five
       profile.week = result.week
-      if (result.plan) profile.plan = result.plan
       profile.at = result.at
       profile.error = undefined
 
       // Metadata is optional. A transient metadata read must not invalidate fresh limits.
       let refreshedMeta: CodexAccountMeta | null = null
       try { refreshedMeta = parseCodexAuthMeta(readFileSync(pAuth, 'utf8')) } catch { /* optional */ }
+      profile.plan = resolveCodexPlan(result.plan, refreshedMeta?.plan ?? profile.plan)
       if (refreshedMeta) {
-        if (refreshedMeta.plan) profile.plan = refreshedMeta.plan
         if (refreshedMeta.activeUntil) profile.activeUntil = refreshedMeta.activeUntil
         if (!active && refreshedMeta.lastRefresh) profile.lastRefresh = refreshedMeta.lastRefresh
         if (refreshedMeta.email) {

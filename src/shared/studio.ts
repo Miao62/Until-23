@@ -1,4 +1,5 @@
 import { defaultLocation } from './astroLocation'
+import { formatCodexPlan } from './parsers'
 import { sinaTickTime } from './minuteBars'
 import { appendLiveSparkPoint } from './marketHours'
 import { GEMINI_LOGO_SVG, CLAUDE_LOGO_SVG, CHATGPT_LOGO_SVG } from './brands'
@@ -357,7 +358,7 @@ export type Command =
   | { type: 'readCpuTemperature' }
   | { type: 'tab'; tab: Tab; expand?: boolean; focus?: boolean }
   | { type: 'config'; patch: Partial<Config> }
-  | { type: 'refresh' | 'usageRefresh' | 'codexAccountsRefresh' | 'codexAccountsImport' | 'codexAccountAdd' | 'claudeLogin' | 'claudeLogout' | 'pause' | 'resume' | 'new' | 'marketRefresh' | 'macroRefresh' | 'fedRefresh' | 'searchStartEverything' | 'clipClear' | 'portfolioRefresh' | 'portfolioImportCsv' }
+  | { type: 'refresh' | 'usageRefresh' | 'usagePulse' | 'codexAccountsRefresh' | 'codexAccountsImport' | 'codexAccountAdd' | 'claudeLogin' | 'claudeLogout' | 'pause' | 'resume' | 'new' | 'marketRefresh' | 'macroRefresh' | 'fedRefresh' | 'searchStartEverything' | 'clipClear' | 'portfolioRefresh' | 'portfolioImportCsv' }
   | { type: 'codexAccountSwitch' | 'codexAccountRemove'; id: string }
   | { type: 'codexAutoRestart'; enabled: boolean }
   | { type: 'send'; text: string }
@@ -385,13 +386,17 @@ export function percent(n?: number) {
   if (n < 100 && n > 99.9) return '>99.9%'
   return Number(n.toFixed(1)) + '%'
 }
+export function codexWeeklyOnly(row?:Reading) {
+  return formatCodexPlan(row?.plan)==='Pro 100' && (!row?.five || row.five.disabled)
+}
 export function summary(rows: Reading[], now: number) {
+  const expected=members.length*2-(codexWeeklyOnly(rows[2]) ? 1 : 0)
   const limits = rows.flatMap((r, i) => r.error ? [] : (['five', 'week'] as const).flatMap(k => {
     const value = usable(r[k], now)
     return value === undefined ? [] : [{ value, i, k }]
   })).sort((a, b) => a.value - b.value)
   const low = limits[0]
-  return { count: limits.length, low, label: low ? members[low.i].brand + ' ' + (low.k === 'five' ? '5h' : '周额度') + (low.value === 0 ? ' 已用尽' : ' 剩 ' + percent(low.value)) : '等待有效读数' }
+  return { count: limits.length, expected, low, label: low ? members[low.i].brand + ' ' + (low.k === 'five' ? '5h' : '周额度') + (low.value === 0 ? ' 已用尽' : ' 剩 ' + percent(low.value)) : '等待有效读数' }
 }
 export function marketSummary(quotes: MarketQuote[]) {
   const valid = quotes.filter(q => !q.error && Number.isFinite(q.changePct))

@@ -1,5 +1,7 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
+import { needsMeter, readRollout, UsageWatch } from './usageMeter'
+import { addParts, weekMs, type Sample } from '../../src/shared/tokenInsights'
 import { Worker } from 'node:worker_threads'
 import { homedir } from 'node:os'
 import { basename, extname, join } from 'node:path'
@@ -12,7 +14,6 @@ import {
   normalizeModelId,
   parseAgyGenMetadata,
   parseAgyStepMetadata,
-  parseCodexRolloutJsonl,
   type DailyBreakdown,
   type SessionLedgerEntry,
   type TokenUsageState
@@ -115,6 +116,9 @@ export class TokenUsageService {
   private stopped = false
   private refreshPromise: Promise<void> | null = null
   private worker?: Worker
+  private watcher: UsageWatch
+  private idle?: NodeJS.Timeout
+  private lastWrite=0
 
   constructor(
     private dataDir: string,
@@ -123,6 +127,7 @@ export class TokenUsageService {
     private background = false
   ) {
     this.homeDir = homeDir
+    this.watcher = new UsageWatch(homeDir)
     this.ledgerPath = join(dataDir, 'token-ledger.json')
     if (!background) this.loadLedger()
   }
@@ -187,42 +192,84 @@ export class TokenUsageService {
     }
   }
 
-  async refresh(): Promise<void> {
+  private releaseWhenIdle(){
+    clearTimeout(this.idle)
+    this.idle=setTimeout(()=>{
+      if(this.refreshPromise){this.releaseWhenIdle();return}
+      const worker=this.worker
+      this.worker=undefined
+      void worker?.terminate()
+    },8000)
+  }
+
+  async pulse() {
+    if(this.stopped)return
+    this.releaseWhenIdle()
+    if (!this.stopped && !this.refreshPromise && this.watcher.due(Date.now())) await this.refresh(true)
+  }
+
+  async refresh(quiet = false): Promise<void> {
     if (this.stopped) return
     if (this.refreshPromise) return this.refreshPromise
-    this.refreshPromise = (this.background ? this.runWorker() : this.runRefresh()).finally(() => {
+    this.refreshPromise = (this.background ? this.runWorker(quiet) : this.runRefresh(quiet)).finally(() => {
       this.refreshPromise = null
     })
     return this.refreshPromise
   }
 
-  private async runWorker() {
-    this.state = { ...this.state, busy: true, error: '' }
-    this.changed()
+  private async runWorker(quiet:boolean) {
+    if (!quiet || !this.state.updatedAt) {
+      this.state = { ...this.state, busy: true, error: '' }
+      this.changed()
+    }
     try {
       const output = await new Promise<TokenUsageState>((resolve, reject) => {
         const script = join(__dirname, 'usage-worker.cjs').replace(/app\.asar([\\/])/, 'app.asar.unpacked$1')
-        const worker = this.worker = new Worker(script, { workerData: { dataDir: this.dataDir, home: this.homeDir } })
-        worker.once('error', reject)
-        worker.once('exit', () => reject(Error('用量统计中断，请重试')))
-        worker.on('message', (msg: { cached: boolean; state: TokenUsageState }) => {
-          if (!msg.cached) resolve(msg.state)
-          else if (!this.stopped && msg.state.updatedAt > this.state.updatedAt) {
-            this.state = { ...msg.state, busy: true }
+        const reuse=this.worker
+        const worker=this.worker=reuse ?? new Worker(script,{workerData:{
+          dataDir:this.dataDir,home:this.homeDir,live:quiet
+        }})
+        const cleanup=()=>{
+          worker.off('message',onMessage)
+          worker.off('exit',onExit)
+          worker.off('error',onError)
+        }
+        const onError=(err:Error)=>{
+          cleanup()
+          if(this.worker===worker)this.worker=undefined
+          reject(err)
+        }
+        const onExit=()=>onError(Error('用量统计中断，请重试'))
+        const onMessage=(msg:{cached:boolean;state:TokenUsageState})=>{
+          if(!msg.cached){
+            cleanup()
+            if(!quiet && !reuse)this.worker=undefined
+            resolve(msg.state)
+          }else if(!this.stopped && msg.state.updatedAt>this.state.updatedAt){
+            this.state={...msg.state,busy:true}
             this.changed()
           }
-        })
+        }
+        if(!reuse) {
+          // An idle worker can exit between two refreshes.
+          const clear=()=>{if(this.worker===worker)this.worker=undefined}
+          worker.once('exit',clear)
+          worker.once('error',clear)
+        }
+        worker.once('error',onError)
+        worker.once('exit',onExit)
+        worker.on('message',onMessage)
+        if(reuse)worker.postMessage(quiet)
       })
       if (!this.stopped) this.state = output
     } catch (error) {
       if (!this.stopped) this.state = { ...this.state, busy: false, error: String(error) }
     } finally {
-      this.worker = undefined
       if (!this.stopped) this.changed()
     }
   }
 
-  private async runRefresh(): Promise<void> {
+  private async runRefresh(quiet:boolean): Promise<void> {
     this.state = { ...this.state, busy: true, error: '' }
     this.changed()
 
@@ -243,7 +290,16 @@ export class TokenUsageService {
       this.scanCodex()
 
       const now = Date.now()
-      this.saveLedger(now)
+      const cutoff=now-weekMs-86400000
+      for(const entry of Object.values(this.entries)){
+        if(entry.meter?.length)entry.meter=entry.meter.filter(row=>row[0]>=cutoff)
+      }
+      // The source logs remain authoritative. Checkpoint at most once per
+      // minute during live viewing instead of rewriting an entire ledger per tick.
+      if(!quiet || now-this.lastWrite>=60000){
+        this.saveLedger(now)
+        this.lastWrite=now
+      }
       this.state = aggregateLedger(this.distinctEntries(), now)
     } catch (e) {
       this.state = {
@@ -297,7 +353,7 @@ export class TokenUsageService {
         const entryKey = `agy:${cid}`
         const stampKey = `agy-db:${fullPath}`
         const newStamp = this.stampMatches(stampKey, fullPath)
-        if (!newStamp && this.entries[entryKey]) continue
+        if (!newStamp && !needsMeter(this.entries[entryKey])) continue
 
         const db = openReadOnly(fullPath)
         if (!db) continue
@@ -351,6 +407,8 @@ export class TokenUsageService {
           let longestTurnMs = 0
           let minTs = Number.MAX_SAFE_INTEGER
           let maxTs = 0
+          const meter:Sample[]=[]
+          const cutoff=Date.now()-weekMs-86400000
           const modelTotals = new Map<string, number>()
           const daily: Record<string, DailyBreakdown> = {}
 
@@ -395,6 +453,14 @@ export class TokenUsageService {
             b.turns += 1
             b.models[modelId] = (b.models[modelId] || 0) + rowTotal
             b.hourly[hr] += rowTotal
+            addParts(b.priced ??= {},modelId,g.freshInput,g.cachedInput,g.totalOutput)
+            // File mtime is not a generation timestamp. Don't register a burst
+            // when old conversations are copied or first indexed.
+            const start=stepMatch?.createdAtMs || orderedStepTs[i]
+            if(start && start>=cutoff){
+              const end=start+(stepMatch?.durMs || g.durationMs || 0)
+              meter.push([end<=Date.now()?end:start,modelId,rowTotal,g.freshInput,g.cachedInput,g.totalOutput])
+            }
           }
 
           if (totalTokens > 0) {
@@ -407,7 +473,7 @@ export class TokenUsageService {
             this.entries[entryKey] = {
               key: entryKey,
               id: cid,
-              source: 'agy',
+              source: 'agy', meter,
               model: primaryModel,
               isAutomated,
               createdAt: minTs === Number.MAX_SAFE_INTEGER ? fileFallbackMs : minTs,
@@ -502,15 +568,15 @@ export class TokenUsageService {
             const stampKey = `codex-jsonl:${rolloutPath}`
             const newStamp = this.stampMatches(stampKey, rolloutPath)
             const prev = this.entries[entryKey]
-            if (!newStamp && prev && prev.hasBreakdown && prev.totalTokens >= tokensUsed) {
+            if (!newStamp && !prev && !tokensUsed) continue
+            if (!newStamp && prev && !needsMeter(prev) && prev.totalTokens >= tokensUsed) {
               // Still refresh longestTurnMs if updated in thread_turns
               if (longestTurnMs > prev.longestTurnMs) prev.longestTurnMs = longestTurnMs
               continue
             }
 
             try {
-              const text = readFileSync(rolloutPath, 'utf-8')
-              const parsed = parseCodexRolloutJsonl(text, modelId, updatedAt)
+              const parsed = readRollout(rolloutPath,modelId,updatedAt,prev)
               const effectiveTotal = Math.max(tokensUsed, parsed.totalTokens)
               if (effectiveTotal <= 0) {
                 if (newStamp) this.stamps[stampKey] = newStamp
@@ -538,7 +604,7 @@ export class TokenUsageService {
                 isAutomated,
                 createdAt,
                 updatedAt,
-                totalTokens: effectiveTotal,
+                totalTokens: effectiveTotal, meter:parsed.meter, cursor:parsed.cursor,
                 cachedInput: parsed.cachedInput,
                 freshInput: parsed.freshInput,
                 reasoningOutput: parsed.reasoningOutput,
@@ -634,12 +700,11 @@ export class TokenUsageService {
       const newStamp = this.stampMatches(stampKey, fullPath)
       const fileId = basename(fullPath, '.jsonl')
       const entryKey = `codex:file-${fileId}`
-      if (!newStamp && this.entries[entryKey]) continue
+      if (!newStamp && !needsMeter(this.entries[entryKey])) continue
 
       try {
-        const text = readFileSync(fullPath, 'utf-8')
         const fallbackTs = newStamp?.mtimeMs || Date.now()
-        const parsed = parseCodexRolloutJsonl(text, 'codex', fallbackTs)
+        const parsed = readRollout(fullPath,'codex',fallbackTs,this.entries[entryKey])
         if (parsed.totalTokens > 0) {
           this.entries[entryKey] = {
             key: entryKey,
@@ -658,7 +723,7 @@ export class TokenUsageService {
             hasBreakdown: true,
             turns: Math.max(parsed.turns, 1),
             longestTurnMs: 0,
-            daily: parsed.daily
+            daily: parsed.daily, meter:parsed.meter, cursor:parsed.cursor
           }
         }
         if (newStamp) this.stamps[stampKey] = newStamp
@@ -670,6 +735,8 @@ export class TokenUsageService {
 
   stop() {
     this.stopped = true
+    clearTimeout(this.idle)
+    this.watcher.stop()
     void this.worker?.terminate()
   }
 }

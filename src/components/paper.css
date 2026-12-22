@@ -32,6 +32,23 @@
 .paper-state.ready i{background:#57c8a6;box-shadow:0 0 0 4px #57c8a61a}
 .paper-state.ready{color:var(--text)}
 .paper-state.warn{color:var(--accent)}
+.paper-phase{display:inline-flex;align-items:center;gap:5px;color:var(--paper-session);font-weight:600;white-space:nowrap}
+.paper-book[data-session=pre]{--paper-session:var(--accent)}
+.paper-book[data-session=post]{--paper-session:color-mix(in srgb,#eb9467 75%,var(--text))}
+.paper-book[data-session=overnight]{--paper-session:color-mix(in srgb,#9088f1 73%,var(--text))}
+.paper-signal{display:inline-flex;height:14px;gap:2px;align-items:center;margin-left:10px;vertical-align:middle;color:var(--paper-session)}
+.paper-signal i{height:12px;width:2px;border-radius:2px;background:currentColor;animation:paper-listening 1.9s ease-in-out infinite}
+.paper-signal i:nth-child(2){animation-delay:-.24s}
+.paper-signal i:nth-child(3){animation-delay:-.48s}
+.paper-signal i:nth-child(4){animation-delay:-.72s}
+.paper-signal i:nth-child(5){animation-delay:-.96s}
+@keyframes paper-listening{
+  0%,70%,100%{transform:scaleY(.23);opacity:.45}
+  35%{transform:scaleY(1);opacity:1}
+}
+.paper-book[data-listening] .paper-balance :is(.rise,.fall){animation-duration:.76s}
+.paper-book[data-listening] .paper-flash{animation-duration:1.2s}
+.paper-book[data-listening] .paper-point.alive::before{animation-duration:2.4s}
 .paper-example{background:var(--tint);color:var(--accent);padding:2px 6px;border-radius:5px}
 .paper-toggle{background:var(--surface-2);padding:3px;border-radius:8px;gap:2px}
 .paper-toggle button{padding:3px 9px;font-size:var(--fs-caption);font-weight:500;border-radius:5px;color:var(--muted);white-space:nowrap}
@@ -72,6 +89,9 @@
 .paper-chart-top .paper-toggle{background:transparent}
 .paper-axis span:only-child{margin-left:auto}
 .paper-wait{display:grid;place-items:center;color:var(--faint)}
+.paper-await{display:flex;align-items:center;gap:12px;width:100%;justify-content:center;color:var(--muted)}
+.paper-await::before,.paper-await::after{content:"";height:1px;width:20%;background:linear-gradient(90deg,transparent,var(--line-strong))}
+.paper-await::after{transform:scaleX(-1)}
 .paper-point{position:absolute;transform:translate(-50%,-50%);width:7px;height:7px;background:currentColor;border-radius:50%;pointer-events:none}
 .paper-point.alive::before{content:"";position:absolute;inset:0;border-radius:inherit;background:currentColor;animation:paper-pulse 1.6s ease-out infinite}
 @keyframes paper-pulse{from{opacity:.42;transform:scale(1)}to{opacity:0;transform:scale(3.7)}}
@@ -172,5 +192,6 @@
   .market-page:has(.paper-book) .actions{grid-column:2;grid-row:1}
 }
 @media(prefers-reduced-motion:reduce){
-  .paper-book *,.paper-point.alive::before{animation:none!important}
+  .paper-book *,.paper-point.alive::before{animation:none!important;transition:none!important}
+  .paper-signal{display:none}
 }

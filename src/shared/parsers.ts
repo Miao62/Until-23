@@ -25,15 +25,22 @@ export function parseAgy(json:string):Reading[] {
   }
   return rows
 }
+// The desktop client uses prolite for the personal Pro 100 tier. Never infer
+// a tier from usage, a missing 5h window, or the position of a profile.
+const codexPlans:Record<string,string>={
+  plus:'Plus', pro:'Pro', prolite:'Pro 100', pro100:'Pro 100',
+  pro200:'Pro 200', pro500:'Pro 500', team:'Team', enterprise:'Enterprise',
+  edu:'Edu', go:'Go', free:'Free', business:'Business'
+}
 export function formatCodexPlan(raw:unknown):string|undefined {
-  if(typeof raw!=='string') return undefined
-  const s=raw.trim().toLowerCase()
-  if(!s) return undefined
-  const map:Record<string,string>={
-    plus:'Plus', pro:'Pro', team:'Team', enterprise:'Enterprise',
-    edu:'Edu', go:'Go', free:'Free', business:'Business'
-  }
-  return map[s] ?? (s[0].toUpperCase()+s.slice(1))
+  if(typeof raw!=='string')return
+  const key=raw.trim().toLowerCase().replace(/[ _-]+/g,'')
+  return Object.hasOwn(codexPlans,key) ? codexPlans[key] : undefined
+}
+export function resolveCodexPlan(live:unknown,metadata:unknown):string|undefined {
+  const plan=formatCodexPlan(live), fallback=formatCodexPlan(metadata)
+  if(plan==='Pro' && fallback?.startsWith('Pro '))return fallback
+  return plan ?? fallback
 }
 export function parseCodex(result:any):Reading {
   const b=result?.rateLimitsByLimitId?.codex??result?.rateLimits
@@ -44,7 +51,8 @@ export function parseCodex(result:any):Reading {
     if(used===undefined||used<0||used>100||(mins!==300&&mins!==10080)) continue
     row[mins===300?'five':'week']={percent:100-used,disabled:false,reset:ts && ts>0 && ts<253402300800?ts*1000:undefined}
   }
-  const plan=formatCodexPlan(b.planType ?? b.plan_type ?? result?.planType ?? result?.plan_type)
+  const plan=resolveCodexPlan(b.planType ?? b.plan_type,
+    resolveCodexPlan(result?.rateLimits?.planType ?? result?.rateLimits?.plan_type, result?.planType ?? result?.plan_type))
   if(plan) row.plan=plan
   return row
 }

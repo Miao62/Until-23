@@ -2,7 +2,7 @@ import type { PaperStream } from './paperStream'
 import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { readMinuteBars } from '../../src/shared/minuteBars'
-import { exampleBook, sessionOpen, stock, validateAccount, type History, type PaperAccount, type Print, type Rates, type Tape } from '../../src/shared/paperAccount'
+import { exampleBook, paperWindow, stock, validateAccount, type History, type PaperAccount, type Print, type Rates, type Tape, type PaperSession } from '../../src/shared/paperAccount'
 
 type FetchData = (url: string, signal: AbortSignal, referer?: string) => Promise<string>
 type Instrument = ReturnType<typeof stock>
@@ -20,7 +20,44 @@ function timeOf(date: string, us: boolean) {
   return easternHour.format(winter) === iso.slice(11,13) ? winter : winter - 3600000
 }
 
-export function parseTape(text: string, assets: Instrument[], from: '新浪' | '腾讯') {
+const months = 'Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec'.split(' ')
+
+// Sina's US feed updates the envelope timestamp even if field 1 still
+// contains yesterday's close. Fields 24/25 are New York trade times.
+function tradeAt(stamp: string, now: number) {
+  const m = /^([A-Z][a-z]{2})\s+(\d{1,2})\s+(\d{1,2}):(\d\d)\s*(AM|PM)\s+(EST|EDT)$/.exec(stamp?.trim())
+  if (!m) return
+  const month = months.indexOf(m[1]), hour = Number(m[3]), minute = Number(m[4])
+  if (month < 0 || hour < 1 || hour > 12 || minute > 59 || +m[2] < 1 || +m[2] > 31) return
+  const offset = m[6] === 'EST' ? 5 : 4
+  const year = new Date(now).getUTCFullYear()
+  for (const y of [year,year-1]) {
+    const day = Date.UTC(y,month,+m[2])
+    if (new Date(day).getUTCMonth() !== month) continue
+    const t = day + ((hour%12 + (m[5] === 'PM' ? 12 : 0) + offset)*60 + minute)*60000
+    if (t <= now + 5000 && now - t < 8*86400000) return t
+  }
+}
+
+function extendedPrint(base: Print, fields: string[], now: number, session: PaperSession): Print {
+  const close = base.price
+  const regularAt = tradeAt(fields[25],now)
+  const extAt = tradeAt(fields[24],now)
+  const beforeOpen = session === 'pre' || session === 'overnight'
+  const prev = beforeOpen ? close : base.prev
+  if (valid(+fields[21]) && extAt && regularAt && extAt > regularAt) {
+    const period = paperWindow(extAt).session
+    if (period !== 'regular' && period !== 'closed') {
+      const stamp = base.time
+      const time = stamp && stamp >= extAt && stamp < extAt+60000 && stamp <= now+5000 ? stamp : extAt
+      return {...base, period, price:+fields[21], time, prev, close}
+    }
+  }
+  return {...base, period:'regular', time:regularAt, prev, close}
+}
+
+export function parseTape(text: string, assets: Instrument[], from: '新浪' | '腾讯', now?: number) {
+  const session = now == null ? 'regular' : paperWindow(now).session
   const primary = from === '新浪'
   const ids = new Map(assets.map(a => [primary ? a.sina : tencent(a), a]))
   const quotes: Record<string, Print> = {}
@@ -39,7 +76,19 @@ export function parseTape(text: string, assets: Instrument[], from: '新浪' | '
     if (!valid(price) || !valid(prev)) continue
     const time = timeOf(fields[primary ? 3 : 30] ?? '', !primary)
     const name = fields[primary ? 0 : 1] || a.symbol
-    quotes[a.symbol] = { symbol: a.symbol, price, prev, name: name.slice(0, 40), time, source: from }
+    const base: Print = { symbol: a.symbol, price, prev, name: name.slice(0, 40), time, source: from }
+    if (session === 'regular') {
+      const trade = primary && now != null ? tradeAt(fields[25],now) : undefined
+      // The first regular print may arrive after 09:30. Don't overwrite
+      // the last pre-market print with yesterday's close in the meantime.
+      if (trade && time && time - trade >= 60000) base.time = trade
+      quotes[a.symbol] = {...base, period:'regular'}
+    } else if (primary) {
+      quotes[a.symbol] = extendedPrint(base,fields,now!,session)
+    } else {
+      quotes[a.symbol] = {...base, period:'regular', close:price,
+        prev:session === 'pre' || session === 'overnight' ? price : prev}
+    }
   }
   return { rates, quotes }
 }
@@ -57,6 +106,9 @@ export class PaperService {
   private historyJob?: Promise<History>
   private historyExpiry = 0
   private fxAt = 0
+  private extendedPoll = 0
+  private historySession?: PaperSession
+  private chartPrices = new Map<string,Print>()
   constructor(dir: string, private request: FetchData, private stream?: Pick<PaperStream, 'watch' | 'latest' | 'stop'>) {
     this.file = join(dir, 'paper-account.json')
   }
@@ -91,56 +143,92 @@ export class PaperService {
     this.next = 0
     this.failures = 0
     this.pollAfter = 0
+    this.extendedPoll = 0
+    this.chartPrices.clear()
   }
   tick(now = Date.now()): Promise<Tape> {
     if (this.pending) return this.pending
     const assets = (this.read() ?? exampleBook).positions.map(row => stock(row.symbol))
-    const open = sessionOpen(now)
-    if (this.last && this.last.open === open && now < this.next) return Promise.resolve(this.last)
-    if (open) this.stream?.watch(assets.map(a => a.yahoo), now)
+    const window = paperWindow(now)
+    if (this.last?.session !== window.session) {
+      this.next = this.pollAfter = this.extendedPoll = this.failures = 0
+    }
+    if (this.last && now < this.next) return Promise.resolve(this.last)
+    if (window.session !== 'closed') this.stream?.watch(assets.map(a => a.yahoo), now, window.session !== 'regular')
     else this.stream?.stop()
     const signal = this.controller.signal
-    const pending = this.fetchQuotes(assets, now, open, signal).finally(() => {
+    const pending = this.fetchQuotes(assets, now, window, signal).finally(() => {
       if (this.pending === pending) this.pending = undefined
     })
     this.pending = pending
     return pending
   }
-  private async fetchQuotes(assets: Instrument[], now: number, open: boolean, signal: AbortSignal) {
+  private async fetchQuotes(assets: Instrument[], now: number, window: ReturnType<typeof paperWindow>, signal: AbortSignal) {
+    const {session,start} = window
+    const open = session !== 'closed'
+    const extended = open && session !== 'regular'
     const fxDue = !this.fxAt || now - this.fxAt >= 60_000
     const streamQuotes: Record<string, Print> = {}
     for (const a of assets) {
-      const tick = open && this.stream?.latest(a.yahoo, now)
+      if (!open) break
+      const tick = this.stream?.latest(a.yahoo, now, extended)
       const last = this.last?.quotes[a.symbol]
-      if (!tick || (last?.time && tick.time < last.time)) continue
-      const prev = tick.prev ?? last?.prev
+      if (!tick || tick.time < start || tick.time > now+5000 || (last?.time && tick.time < last.time)) continue
+      const sameSession = this.last?.session === session && !!last?.time && last.time >= start
+      // Yahoo's post-market change is measured from today's closing print,
+      // while the account shows the entire day's change against yesterday.
+      const previousDay = this.last?.session === 'regular' || this.last?.session === 'post'
+      const prev = session === 'post' ? (previousDay ? last?.prev : undefined)
+        : session === 'regular' ? tick.prev ?? (sameSession ? last?.prev : undefined)
+        : (sameSession ? last?.close : undefined) ?? tick.prev ?? (sameSession ? last?.prev : undefined)
       if (prev) streamQuotes[a.symbol] = {
         symbol: a.symbol, price: tick.price, time: tick.time, name: last?.name ?? a.symbol,
-        prev: last && Math.abs(last.prev - prev) < 0.001 ? last.prev : prev, source: 'Yahoo'
+        prev: last && Math.abs(last.prev - prev) < 0.001 ? last.prev : prev,
+        source:'Yahoo', period:session, close:extended ? (session === 'post' ? tick.prev ?? last?.close : prev) : undefined
       }
     }
-    const canPoll = now >= this.pollAfter
+    const canPoll = now >= this.pollAfter && (!extended || now >= this.extendedPoll)
     const codes = canPoll ? assets.filter(a => !streamQuotes[a.symbol]).map(a => a.sina) : []
     if (fxDue && canPoll) codes.push('fx_susdcny','fx_shkdcny')
+    if (extended && codes.length) this.extendedPoll = now + 5000
     const primary = codes.length ? await this.request('https://hq.sinajs.cn/list=' + codes.join(','), signal,
       'https://finance.sina.com.cn/').catch(() => '') : ''
     signal.throwIfAborted()
-    const { rates, quotes } = parseTape(primary, assets, '新浪')
+    const { rates, quotes } = parseTape(primary, assets, '新浪', now)
     Object.assign(quotes, streamQuotes)
     const missed = assets.filter(a => !quotes[a.symbol])
     if (missed.length && canPoll) {
       const raw = await this.request('https://qt.gtimg.cn/q=' + missed.map(tencent).join(','), signal,
         'https://gu.qq.com/').catch(() => '')
       signal.throwIfAborted()
-      Object.assign(quotes, parseTape(raw, missed, '腾讯').quotes)
+      Object.assign(quotes, parseTape(raw, missed, '腾讯', now).quotes)
     }
+    const waiting: string[] = []
     const missing: string[] = []
     for (const a of assets) {
-      const p = this.last?.quotes[a.symbol], q = quotes[a.symbol]
-      if (!q || (p?.time && q.time && q.time < p.time)) {
-        missing.push(a.symbol)
-        if (p) quotes[a.symbol] = p
+      const p = this.last?.quotes[a.symbol]
+      let q = quotes[a.symbol]
+      if (extended) {
+        const chart = this.chartPrices.get(a.symbol)
+        if (chart && chart.period === session && chart.time! >= start && chart.time! <= now &&
+            now-chart.time! < 120000 && (!q?.time || chart.time! > q.time)) {
+          q = {...chart, name:q?.name ?? p?.name ?? chart.name}
+        }
       }
+      // Sparse extended-hours prints can stay unchanged for minutes. Keep
+      // the freshest print between polls, never re-date it as a new trade.
+      if (!q || (p?.time && (!q.time || q.time < p.time))) {
+        const unavailable = canPoll ? !q : this.last?.missing.includes(a.symbol)
+        if (!extended || !p || unavailable) missing.push(a.symbol)
+        if (p) {
+          q = p
+          if ((session === 'overnight' || session === 'pre') && p.close && p.time && p.time < start) {
+            q = {...p, prev:p.close}
+          }
+        }
+      }
+      if (q) quotes[a.symbol] = q
+      if (extended && (q?.period !== session || !q.time || q.time < start)) waiting.push(a.symbol)
     }
     const hasRates = rates.hkdCny && rates.usdCny
     const failed = missing.length === assets.length
@@ -150,15 +238,18 @@ export class PaperService {
     }
     this.next = open ? now + 750 : failed ? this.pollAfter : now + (missing.length ? 10000 : 60000)
     if (hasRates) this.fxAt = now
-    else if (fxDue) this.fxAt = now - 50000
+    else if (fxDue && canPoll) this.fxAt = now - 50000
     return this.last = {
-      open, quotes, rates: { ...this.last?.rates, ...rates }, missing,
+      open, session, waiting, quotes, rates: { ...this.last?.rates, ...rates }, missing,
       cachedFx: fxDue ? !hasRates : this.last?.cachedFx,
-      received: failed ? (this.last?.received ?? 0) : Date.now()
+      received: failed ? (this.last?.received ?? 0) : now
     }
   }
-  history(now = Date.now()) {
-    if (this.historyJob && now < this.historyExpiry) return this.historyJob
+  history(now = Date.now()): Promise<History> {
+    const {session,start} = paperWindow(now)
+    if (this.historyJob && this.historySession === session && now < this.historyExpiry) return this.historyJob
+    this.historySession = session
+    const extended = session !== 'regular' && session !== 'closed'
     const assets = (this.read() ?? exampleBook).positions.map(row => stock(row.symbol))
     // Larger books use the local series. Don't fan out dozens of requests.
     if (assets.length > 12) return Promise.resolve({})
@@ -167,12 +258,24 @@ export class PaperService {
     const worker = async () => {
       while (assets.length && !signal.aborted) {
         const a = assets.shift()!
-        const url = 'https://query1.finance.yahoo.com/v8/finance/chart/' + encodeURIComponent(a.yahoo) + '?interval=1m&range=1d'
+        const url = 'https://query1.finance.yahoo.com/v8/finance/chart/' + encodeURIComponent(a.yahoo) + '?interval=1m&range=1d' +
+          (extended ? '&includePrePost=true' : '')
         try {
           const raw = JSON.parse(await this.request(url, signal))
-          if (raw?.chart?.result?.[0]?.meta?.symbol?.toUpperCase() !== a.yahoo) continue
-          const bars = readMinuteBars('yahoo', raw)
-          if (bars.length) history[a.symbol] = bars.map(b => ({ time: b.time, value: b.close }))
+          const meta = raw?.chart?.result?.[0]?.meta
+          if (signal.aborted || meta?.symbol?.toUpperCase() !== a.yahoo) continue
+          const bars = readMinuteBars('yahoo', raw, now)
+          const last = bars.at(-1)
+          if (!last) continue
+          history[a.symbol] = bars.map(b => ({ time:b.time, value:b.close }))
+          // A minute close can fill in a quiet security. Preserve minute
+          // precision and reject yesterday's bars in the overnight session.
+          const prev = session === 'post' ? meta.previousClose : meta.regularMarketPrice
+          if (extended && last.time >= start && last.time > (this.chartPrices.get(a.symbol)?.time ?? 0)
+              && valid(last.close) && valid(prev)) {
+            this.chartPrices.set(a.symbol,{symbol:a.symbol,name:a.symbol,price:last.close,prev,
+              time:last.time,source:'Yahoo',period:session,close:meta.regularMarketPrice})
+          }
         } catch { /* per-second data is independent of chart history */ }
       }
     }

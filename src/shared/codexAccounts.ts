@@ -1,5 +1,5 @@
 import type { Limit, Reading } from './studio'
-import { formatCodexPlan } from './parsers'
+import { resolveCodexPlan } from './parsers'
 
 export interface CodexAccountMeta {
   accountId?: string
@@ -125,7 +125,10 @@ export function parseCodexAuthMeta(rawJson: string): CodexAccountMeta | null {
   const accountId = pickString(tokens?.account_id) ?? pickString(authClaim?.chatgpt_account_id)
   const userId = pickString(authClaim?.chatgpt_user_id)
   const email = pickString(idPayload?.email) ?? pickString(profileClaim?.email)
-  const plan = formatCodexPlan(authClaim?.chatgpt_plan_type)
+  const accessClaim = (accessAuth && typeof accessAuth === 'object' ? accessAuth : undefined) as Record<string, unknown> | undefined
+  const accessId = pickString(accessClaim?.chatgpt_account_id)
+  const plan = resolveCodexPlan(authClaim?.chatgpt_plan_type,
+    accountId && accessId === accountId ? accessClaim?.chatgpt_plan_type : undefined)
   const activeUntil = pickString(authClaim?.chatgpt_subscription_active_until)
   const lastRefresh = pickString(parsed.last_refresh)
   const authMode = pickString(parsed.auth_mode)
