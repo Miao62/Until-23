@@ -1,7 +1,7 @@
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import { ArrowDownRight, ArrowUpRight, Check, ChevronRight, Eye, EyeOff, MoonStar, Sunrise, Sunset, PencilLine, Plus, Radio, Trash2, X } from 'lucide-react'
 import { currencySign } from '../shared/portfolio'
-import { exampleBook, intraday, PAPER_LIMIT, validateAccount, valuation, type History, type PaperAccount, type Point, type Tape } from '../shared/paperAccount'
+import { exampleBook, intraday, PAPER_LIMIT, paperName, validateAccount, valuation, type History, type PaperAccount, type Point, type Tape } from '../shared/paperAccount'
 import type { PortfolioCurrency, PortfolioState } from '../shared/studio'
 import './paper.css'
 
@@ -188,7 +188,7 @@ function preview(now: number): Tape {
   exampleBook.positions.forEach(({ symbol }, i) => {
     const prev = [145, 305, 410, 440][i], t = Math.floor(now/1000) + 37*i
     const delta = .006*Math.sin(t/41) + .002*Math.sin(t/7) + .0015*Math.sin(t*1.4) + .001*Math.cos(t*7.4)
-    quotes[symbol] = {symbol, name: ['英伟达','苹果','特斯拉','微软'][i], price: +(prev*(1+[.024,.01,-.018,.015][i]+delta)).toFixed(2), prev, time:now, source:'演示'}
+    quotes[symbol] = {symbol, name: paperName(symbol), price: +(prev*(1+[.024,.01,-.018,.015][i]+delta)).toFixed(2), prev, time:now, source:'演示'}
   })
   return { quotes, rates:{usdCny:7,hkdCny:.90}, missing:[], received:now, open:true }
 }
@@ -270,7 +270,8 @@ function usePrices(demo: boolean) {
 }
 
 const lineOptions = ['分时','5 分','1 分'] as const
-function Dashboard({ book, example, demo, toggle, edit }: {
+function Dashboard({ book, example, demo, toggle, edit, savedNames }: {
+  savedNames: Map<string,string>
   book: PaperAccount; example: boolean; demo:boolean; toggle:()=>void; edit:(focus:number)=>void
 }) {
   const [base,setBase] = useState<PortfolioCurrency>(()=>currencies.find(c=>c===preference('base')) ?? 'USD')
@@ -368,6 +369,7 @@ function Dashboard({ book, example, demo, toggle, edit }: {
       <div className="paper-row paper-columns"><span>股票 / 股数</span><span className="paper-spark">走势</span><span>现价 · USD</span><span>今日涨跌</span><span>市值 · {base}</span><span/></div>
       {rows.map((row,i)=>{
         const {q,symbol,value,change} = row
+        const company = paperName(symbol, tape?.names?.[symbol], q?.name, savedNames.get(symbol))
         const stale = tape?.missing.includes(symbol)
         const alert = stale ? (q ? '缓存' : '暂无报价') :
           tape?.waiting?.includes(symbol) ? (q?.period === 'regular' ? '收盘价' : '上次') :
@@ -376,13 +378,13 @@ function Dashboard({ book, example, demo, toggle, edit }: {
         const trail = daily && history[symbol]?.length
           ? [...history[symbol],...series.slice(-1)] : series.filter(p=>p.time > (end?.time ?? 0) - (span === '1 分' ? 60000 : 300000))
         return <button className="paper-row paper-position" key={symbol} disabled={demo} onClick={()=>edit(i)}
-          title={q ? [q.name,q.source,q.time ? new Date(q.time).toLocaleString() : '', alert].filter(Boolean).join(' · ') : symbol}>
+          title={[company || symbol, q?.source, q?.time ? new Date(q.time).toLocaleString() : '', alert].filter(Boolean).join(' · ')}>
           <span className="paper-stock">
             <i style={{background:labels[i%labels.length]}}/>
             <span><b>{symbol}</b><small>{hide ? '••••' : shares.format(row.shares)+' 股'}{alert && <em>{alert}</em>}</small></span>
           </span>
           <span className="paper-spark"><MiniLine data={trail} change={q && q.price-q.prev}/></span>
-          <span><b><QuoteNumber quote value={q?.price} base="USD"/></b><small>{q?.name !== symbol ? q?.name : '美股'}</small></span>
+          <span><b><QuoteNumber quote value={q?.price} base="USD"/></b><small>{company || '—'}</small></span>
           <span style={ink(q && q.price-q.prev)}><b>{q ? percent(100*(q.price/q.prev-1)) : '—'}</b>
             <small>{hide?'••••':change == null ? '—' : money(change,base,true)}</small></span>
           <span><b><QuoteNumber key={base} value={value} base={base} hide={hide}/></b><small>
@@ -399,6 +401,14 @@ function Dashboard({ book, example, demo, toggle, edit }: {
 }
 
 export const PaperView = memo(function PaperView({ portfolio }: { portfolio: PortfolioState }) {
+  // Reuse labels already available locally without copying positions or costs.
+  const savedNames = useMemo(() => {
+    const names = new Map<string,string>()
+    for (const h of portfolio.holdings) {
+      if (h.market === 'US') names.set(h.symbol, paperName(h.symbol, portfolio.quotes[h.symbol]?.name, h.name))
+    }
+    return names
+  }, [portfolio.holdings, portfolio.quotes])
   const [book,setBook] = useState<PaperAccount | null>()
   const [demo,setDemo] = useState(false)
   const [focus,setFocus] = useState<number>()
@@ -412,7 +422,7 @@ export const PaperView = memo(function PaperView({ portfolio }: { portfolio: Por
   if (book === undefined) return <div role="status">{error || '正在打开模拟账户…'}</div>
   return <>
     <Dashboard key={demo?'preview':revision} book={demo ? exampleBook : book ?? exampleBook} example={!book} demo={demo}
-      edit={setFocus} toggle={()=>setDemo(!demo)}/>
+      savedNames={savedNames} edit={setFocus} toggle={()=>setDemo(!demo)}/>
     {focus != null && <Editor focus={focus} book={book ?? exampleBook} portfolio={portfolio}
       onClose={()=>setFocus(undefined)} onSave={next=>{setBook(next);setFocus(undefined);setRevision(v=>v+1)}}/>}
   </>

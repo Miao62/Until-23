@@ -1,4 +1,5 @@
 import { addParts, collectInsights, weekMs, type Parts, type Sample, type InsightData } from './tokenInsights'
+import { formatCodexPlan } from './parsers'
 
 export type TokenSource = 'agy' | 'codex'
 export type TokenSourceFilter = 'all' | TokenSource
@@ -356,7 +357,7 @@ export function parseAgyStepMetadata(buf: Uint8Array): ParsedAgyStepMeta {
 
 // ---------- Codex Rollout JSONL Delta Parser ----------
 
-type WindowStamp={window_minutes?:number;resets_at?:number}
+type WindowStamp={window_minutes?:number;resets_at?:number;used_percent?:number}
 
 export interface ParsedCodexRollout {
   meter: Sample[]
@@ -482,11 +483,13 @@ export function parseCodexRolloutJsonl(content: string, fallbackModel = 'codex',
     bucket.hourly[hr] += dTotal
     addParts(bucket.priced ??= {},currentModel,dFresh,dCachedClamped,dOutput)
     if(Number.isFinite(ts) && ms>=cutoff){
-      const rl = payload.rate_limits as {limit_id?:string;primary?:WindowStamp;secondary?:WindowStamp}|undefined
+      const rl = payload.rate_limits as {limit_id?:string;plan_type?:string;primary?:WindowStamp;secondary?:WindowStamp}|undefined
       const week = rl && (!rl.limit_id || rl.limit_id==='codex') ?
         [rl.primary,rl.secondary].find(w=>w?.window_minutes===10080) : undefined
       const reset=Number(week?.resets_at)*1000
-      meter.push([ms,currentModel,dTotal,dFresh,dCachedClamped,dOutput,Number.isFinite(reset)?reset:0])
+      const pct=week?.used_percent
+      meter.push([ms,currentModel,dTotal,dFresh,dCachedClamped,dOutput,Number.isFinite(reset)?reset:0,
+        typeof pct==='number' && pct>=0 && pct<=100 ? pct : null,formatCodexPlan(rl?.plan_type)??''])
     }
   }
 

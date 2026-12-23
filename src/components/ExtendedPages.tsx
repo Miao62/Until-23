@@ -15,10 +15,9 @@ import {
   type SearchItem,
   type SearchSort,
   type Studio,
-  type TelemetrySample,
   type TelemetryState
 } from '../shared/studio'
-import { appName, processTip, resourceHotspots } from '../shared/telemetry'
+import { appName, processTip, resourceHotspots, type Resource } from '../shared/telemetry'
 import { RefreshCountdown, type Dispatch } from './StudioPages'
 import { PaperView } from './PaperView'
 import { PortfolioView } from './PortfolioView'
@@ -100,7 +99,7 @@ const Sparkline = memo(function Sparkline({
     {secLine && (
       <path d={secLine} fill="none" stroke={secondaryColor || 'var(--sys-net-up)'} strokeWidth="1.4" strokeLinejoin="round" strokeDasharray="4 2" vectorEffect="non-scaling-stroke" />
     )}
-    <circle cx={w - 1.5} cy={lastY} r="2.5" fill={color} />
+    <path d={`M${w},${lastY}h0`} stroke={color} strokeWidth="6" strokeLinecap="round" vectorEffect="non-scaling-stroke" />
   </svg>
 })
 
@@ -560,38 +559,30 @@ function fmtSpeed(kb: number) {
   return kb.toFixed(0) + ' KB/s'
 }
 
-const hotspotDimensions = {
-  cpu: { title: 'CPU 占用', short: 'CPU', icon: Cpu, color: 'var(--sys-cpu)' },
-  gpu: { title: '显卡 / 显存占用', short: 'GPU', icon: Monitor, color: 'var(--sys-gpu)' },
-  memory: { title: '内存占用', short: '内存', icon: MemoryStick, color: 'var(--sys-mem)' }
-}
+const hotspotTitles = { cpu: 'CPU', gpu: '显卡 / 显存', memory: '内存' }
 
-const ResourceHotspots = memo(function ResourceHotspots({ sample }: { sample: TelemetrySample | null }) {
-  const { columns } = useMemo(() => resourceHotspots(sample), [sample])
-  return <section className="sys-hogs" aria-label="资源占用分布">
-    <div className="hog-grid">
-      {columns.map(({ dim, rows, count }) => {
-        const { title, icon: Icon, color } = hotspotDimensions[dim]
-        return <section key={dim} className="hog-card" style={{ '--sys-ink': color } as CSSProperties}>
-          <header><Icon size={14} aria-hidden="true" /><h3>{title}</h3>
-            <small>{count ? count + ' 项偏高' : rows.length ? '平稳' : '暂无读数'}</small>
-          </header>
-          {rows.length ? <ol>{rows.slice(0, 3).map(({ app, level: rowLevel, label, percent }) => (
-            <li key={app.name} data-level={rowLevel} title={processTip(app)}>
-              <div className="hog-app">
-                <span>{appName(app.name)}</span>
-                {app.count > 1 && <small>×{app.count}</small>}
-                {rowLevel !== 'normal' && <em>{rowLevel === 'high' ? '重度' : '高占'}</em>}
-              </div>
-              <b>{label}</b>
-              <div className="hog-meter" aria-hidden="true"><i style={{ transform: 'scaleX(' + Math.min(1, percent / 100) + ')' }} /></div>
-            </li>
-          ))}</ol> : <p>{!sample ? '正在采集…' : dim === 'gpu' ? '当前无显著 GPU 占用进程' : '当前无显著占用进程'}</p>}
-        </section>
-      })}
-    </div>
+function ResourceHotspots({ dim, columns, ready }: {
+  dim: Resource
+  columns: ReturnType<typeof resourceHotspots>['columns']
+  ready: boolean
+}) {
+  const column = columns.find(item => item.dim === dim)
+  if (!column) return null
+  const { rows } = column
+  return <section className="hog-card" aria-label={hotspotTitles[dim] + '程序排名'}>
+    {rows.length ? <ol>{rows.slice(0, 3).map(({ app, level: rowLevel, label, percent }) => (
+      <li key={app.name} data-level={rowLevel} title={processTip(app)}>
+        <div className="hog-app">
+          <span>{appName(app.name)}</span>
+          {app.count > 1 && <small>×{app.count}</small>}
+          {rowLevel !== 'normal' && <em>{rowLevel === 'high' ? '重度' : '高占'}</em>}
+        </div>
+        <b>{label}</b>
+        <div className="hog-meter" aria-hidden="true"><i style={{ transform: 'scaleX(' + Math.min(1, percent / 100) + ')' }} /></div>
+      </li>
+    ))}</ol> : <p>{!ready ? '正在采集…' : dim === 'gpu' ? '当前无显著 GPU 占用进程' : '当前无显著占用进程'}</p>}
   </section>
-})
+}
 
 export const SystemPage = memo(function SystemPage({ telemetry: tel, openingEnabled, notify }: {
   telemetry: TelemetryState; openingEnabled: boolean; notify?: (msg: string) => void
@@ -600,6 +591,7 @@ export const SystemPage = memo(function SystemPage({ telemetry: tel, openingEnab
   const hist = tel.history
   const [manager, setManager] = useState<string | null>(null)
   const isList = manager !== null
+  const rankings = useMemo(() => isList ? [] : resourceHotspots(cur).columns, [cur, isList])
   useEffect(() => {
     window.until.systemView(isList ? 'processes' : 'overview')
   }, [isList])
@@ -693,85 +685,89 @@ export const SystemPage = memo(function SystemPage({ telemetry: tel, openingEnab
     <div className="sys-grid">
       {/* CPU */}
       <section className="sys-card" style={{ '--sys-ink': 'var(--sys-cpu)' } as CSSProperties}>
-        <header>
-          <span className="sys-icon"><Cpu size={15} /></span>
-          <div><b>CPU</b><small>{cur?.cpu.name || '读取处理器信息…'}</small></div>
-          <strong className={highCls(cur?.cpu.percent)}>{cur ? cur.cpu.percent.toFixed(1) + '%' : '—'}</strong>
-        </header>
-        <div className="sys-chart"><Sparkline points={hist.cpu} color="var(--sys-cpu)" height={54} minBound={0} maxBound={100} /></div>
-        <footer>
-          <span>频率 <b>{cur?.cpu.ghz ? cur.cpu.ghz.toFixed(2) + ' GHz' : '—'}</b></span>
-          <span>逻辑核心 <b>{cur?.cpu.cores ?? '—'}</b></span>
-          <span>温度 {cur?.cpu.tempC != null ? <b>{cur.cpu.tempC}°C</b> : cur?.cpu.temperatureAccess ?
-            <button className="thermal-read" title="通过 Windows 授权读取联想 CPU 传感器，本次采集结束后自动停止"
-              disabled={cur.cpu.temperatureAccess === 'pending'}
-              onClick={() => void window.until.command({ type: 'readCpuTemperature' }).catch(() => notify?.('温度读取未启动'))}>
-              {cur.cpu.temperatureAccess === 'pending' ? '读取中…' : '授权读取'}</button> : <b>{cur ? '暂无读数' : '—'}</b>}</span>
-          <span>线程 <b>{cur?.cpu.threads ?? '—'}</b></span>
-        </footer>
-      </section>
-
-      {/* Memory */}
-      <section className="sys-card" style={{ '--sys-ink': 'var(--sys-mem)' } as CSSProperties}>
-        <header>
-          <span className="sys-icon"><MemoryStick size={15} /></span>
-          <div><b>内存</b><small>{cur ? `${cur.memory.usedGb} / ${cur.memory.totalGb} GB` : '读取内存信息…'}</small></div>
-          <strong className={highCls(cur?.memory.percent)}>{cur ? cur.memory.percent.toFixed(1) + '%' : '—'}</strong>
-        </header>
-        <div className="sys-chart"><Sparkline points={hist.ram} color="var(--sys-mem)" height={54} minBound={0} maxBound={100} /></div>
-        <footer>
-          <span>已使用 <b>{cur ? cur.memory.usedGb + ' GB' : '—'}</b></span>
-          <span>可用 <b>{cur ? Math.max(0, cur.memory.totalGb - cur.memory.usedGb).toFixed(1) + ' GB' : '—'}</b></span>
-          <span>总量 <b>{cur ? cur.memory.totalGb + ' GB' : '—'}</b></span>
-          {cur?.memory.tempC != null && <span title="有多个内存条传感器时显示最高温度">温度 <b>{cur.memory.tempC}°C</b></span>}
-        </footer>
+        <div className="sys-measure">
+          <header>
+            <span className="sys-icon"><Cpu size={15} /></span>
+            <div><b>CPU</b><small title={cur?.cpu.name}>{cur?.cpu.name || '读取处理器信息…'}</small></div>
+            <strong className={highCls(cur?.cpu.percent)}>{cur ? cur.cpu.percent.toFixed(1) + '%' : '—'}</strong>
+          </header>
+          <div className="sys-chart"><Sparkline points={hist.cpu} color="var(--sys-cpu)" height={54} minBound={0} maxBound={100} /></div>
+          <footer>
+            <span>频率 <b>{cur?.cpu.ghz ? cur.cpu.ghz.toFixed(2) + ' GHz' : '—'}</b></span>
+            <span>温度 {cur?.cpu.tempC != null ? <b>{cur.cpu.tempC}°C</b> : cur?.cpu.temperatureAccess ?
+              <button className="thermal-read" title="通过 Windows 授权读取联想 CPU 传感器，本次采集结束后自动停止"
+                disabled={cur.cpu.temperatureAccess === 'pending'}
+                onClick={() => void window.until.command({ type: 'readCpuTemperature' }).catch(() => notify?.('温度读取未启动'))}>
+                {cur.cpu.temperatureAccess === 'pending' ? '读取中…' : '授权读取'}</button> : <b>{cur ? '暂无读数' : '—'}</b>}</span>
+            <span>线程 <b>{cur?.cpu.threads ?? '—'}</b></span>
+          </footer>
+        </div>
+        <ResourceHotspots dim="cpu" columns={rankings} ready={!!cur} />
       </section>
 
       {/* GPU */}
       <section className="sys-card" style={{ '--sys-ink': 'var(--sys-gpu)' } as CSSProperties}>
-        <header>
-          <span className="sys-icon"><Monitor size={15} /></span>
-          <div><b>GPU</b><small>{cur?.gpu?.name || '未检测到独立 GPU 遥测'}</small></div>
-          <strong className={highCls(cur?.gpu?.util)}>{cur?.gpu ? cur.gpu.util.toFixed(0) + '%' : '—'}</strong>
-        </header>
-        <div className="sys-chart"><Sparkline points={hist.gpu} color="var(--sys-gpu)" height={54} minBound={0} maxBound={100} /></div>
-        <footer>
-          <span>显存 <b>{cur?.gpu ? `${(cur.gpu.vramUsedMb / 1024).toFixed(1)} / ${(cur.gpu.vramTotalMb / 1024).toFixed(1)} GB (${vramPct}%)` : '—'}</b></span>
-          <span>温度 <b>{cur?.gpu ? cur.gpu.tempC + '°C' : '—'}</b></span>
-        </footer>
+        <div className="sys-measure">
+          <header>
+            <span className="sys-icon"><Monitor size={15} /></span>
+            <div><b>GPU</b><small title={cur?.gpu?.name}>{cur?.gpu?.name || '未检测到独立 GPU 遥测'}</small></div>
+            <strong className={highCls(cur?.gpu?.util)}>{cur?.gpu ? cur.gpu.util.toFixed(0) + '%' : '—'}</strong>
+          </header>
+          <div className="sys-chart"><Sparkline points={hist.gpu} color="var(--sys-gpu)" height={54} minBound={0} maxBound={100} /></div>
+          <footer>
+            <span>显存 <b>{cur?.gpu ? `${(cur.gpu.vramUsedMb / 1024).toFixed(1)} / ${(cur.gpu.vramTotalMb / 1024).toFixed(1)} GB (${vramPct}%)` : '—'}</b></span>
+            <span>温度 <b>{cur?.gpu ? cur.gpu.tempC + '°C' : '—'}</b></span>
+          </footer>
+        </div>
+        <ResourceHotspots dim="gpu" columns={rankings} ready={!!cur} />
       </section>
 
-      {/* Disk & Network */}
-      <section className="sys-card" style={{ '--sys-ink': 'var(--sys-net)' } as CSSProperties}>
-        <header>
-          <span className="sys-icon"><Wifi size={15} /></span>
-          <div><b>网络与磁盘</b><small>{cur ? `${cur.network.name}${cur.network.linkMbps ? ' · ' + cur.network.linkMbps + ' Mbps' : ''}` : '读取中…'}</small></div>
-          <strong className="sys-net-readout">{cur ? fmtSpeed(cur.network.downKb) : '—'}</strong>
-        </header>
-        <div className="sys-chart">
-          <Sparkline points={hist.netDown} secondary={hist.netUp} color="var(--sys-net)" secondaryColor="var(--sys-net-up)" height={54} minBound={0} />
+      {/* Memory */}
+      <section className="sys-card" style={{ '--sys-ink': 'var(--sys-mem)' } as CSSProperties}>
+        <div className="sys-measure">
+          <header>
+            <span className="sys-icon"><MemoryStick size={15} /></span>
+            <div><b>内存</b><small>{cur ? `${cur.memory.usedGb} / ${cur.memory.totalGb} GB` : '读取内存信息…'}</small></div>
+            <strong className={highCls(cur?.memory.percent)}>{cur ? cur.memory.percent.toFixed(1) + '%' : '—'}</strong>
+          </header>
+          <div className="sys-chart"><Sparkline points={hist.ram} color="var(--sys-mem)" height={54} minBound={0} maxBound={100} /></div>
+          <footer>
+            <span>已使用 <b>{cur ? cur.memory.usedGb + ' GB' : '—'}</b></span>
+            <span>可用 <b>{cur ? Math.max(0, cur.memory.totalGb - cur.memory.usedGb).toFixed(1) + ' GB' : '—'}</b></span>
+            {cur?.memory.tempC != null && <span title="有多个内存条传感器时显示最高温度">温度 <b>{cur.memory.tempC}°C</b></span>}
+          </footer>
         </div>
-        <footer>
-          <span><ArrowDown size={11} /> <b>{cur ? fmtSpeed(cur.network.downKb) : '—'}</b></span>
-          <span><ArrowUp size={11} /> <b>{cur ? fmtSpeed(cur.network.upKb) : '—'}</b></span>
-          <span><HardDrive size={11} /> <b>{cur ? `R ${cur.disk.readMb} / W ${cur.disk.writeMb} MB/s` : '—'}</b></span>
-        </footer>
+        <ResourceHotspots dim="memory" columns={rankings} ready={!!cur} />
       </section>
     </div>
-
-    <ResourceHotspots sample={cur} />
     <div className="sys-lower">
-      <section className="sys-panel">
-        <header><span><HardDrive size={13} /> 本地磁盘容量</span><small>活动时间 {cur ? cur.disk.active.toFixed(0) + '%' : '—'}</small></header>
-        <div className="drive-list">
-          {(cur?.disk.drives ?? []).map(d => (
-            <div key={d.name} className="drive-row">
-              <div><b>{d.name}</b><small>{d.label || '本地磁盘'}</small><span>{d.usedGb} / {d.totalGb} GB ({d.percent}%)</span></div>
-              <div className="meter"><i style={{ transform: `scaleX(${Math.min(1, d.percent / 100)})`, background: d.percent >= 90 ? 'var(--neg)' : d.percent >= 70 ? 'var(--warn)' : 'var(--pos)' }} /></div>
-            </div>
-          ))}
-          {!cur?.disk.drives?.length && <p className="muted">正在读取磁盘分区…</p>}
-        </div>
+      <section className="sys-io" aria-label="网络与磁盘">
+        <section className="sys-card sys-network" style={{ '--sys-ink': 'var(--sys-net)' } as CSSProperties}>
+          <header>
+            <span className="sys-icon"><Wifi size={15} /></span>
+            <div><b>网络</b><small title={cur?.network.name}>{cur ? `${cur.network.name}${cur.network.linkMbps ? ' · ' + cur.network.linkMbps + ' Mbps' : ''}` : '读取中…'}</small></div>
+            <span className="net-rates">
+              <span title="下载"><ArrowDown size={13} />{cur ? fmtSpeed(cur.network.downKb) : '—'}</span>
+              <span title="上传"><ArrowUp size={13} />{cur ? fmtSpeed(cur.network.upKb) : '—'}</span>
+            </span>
+          </header>
+          <div className="sys-chart">
+            <Sparkline points={hist.netDown} secondary={hist.netUp} color="var(--sys-net)" secondaryColor="var(--sys-net-up)" height={54} minBound={0} />
+          </div>
+        </section>
+
+        <section className="sys-panel sys-disks">
+          <header><span><HardDrive size={13} /> 本地磁盘容量</span><small>活动时间 {cur ? cur.disk.active.toFixed(0) + '%' : '—'}</small></header>
+          <div className="drive-list">
+            {(cur?.disk.drives ?? []).map(d => (
+              <div key={d.name} className="drive-row">
+                <div><b>{d.name}</b><small>{d.label || '本地磁盘'}</small><span>{d.usedGb} / {d.totalGb} GB ({d.percent}%)</span></div>
+                <div className="meter"><i style={{ transform: `scaleX(${Math.min(1, d.percent / 100)})`, background: d.percent >= 90 ? 'var(--neg)' : d.percent >= 70 ? 'var(--warn)' : 'var(--pos)' }} /></div>
+              </div>
+            ))}
+            {!cur?.disk.drives?.length && <p className="muted">正在读取磁盘分区…</p>}
+          </div>
+        </section>
       </section>
 
       <section className="sys-panel">

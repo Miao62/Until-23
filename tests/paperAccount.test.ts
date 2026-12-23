@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { exampleBook, intraday, paperWindow, sessionOpen, stock, validateAccount, valuation, type Tape } from '../src/shared/paperAccount'
+import { exampleBook, intraday, paperName, paperWindow, sessionOpen, stock, validateAccount, valuation, type Tape } from '../src/shared/paperAccount'
 import { PaperService, parseTape } from '../electron/services/paperService'
 import { readPrice } from '../electron/services/paperStream'
 
@@ -296,4 +296,80 @@ test('盘前分钟数据可补报，旧时段价格及未来数据不能覆盖�
   const quote=(await svc.tick(preAt)).quotes.AAPL
   assert.deepEqual([quote.source,quote.price,quote.prev,quote.time],['Yahoo',121,120,preAt-30000])
   svc.stop()
+})
+
+test('公司名忽略市场名、同名代码和无效值，优先显示中文名称',()=>{
+  assert.equal(paperName('NFLX','NFLX'),'奈飞')
+  assert.equal(paperName('BRK.B','BRK-B',' US.BRK.B ','美股','Berkshire Hathaway'), 'Berkshire Hathaway')
+  assert.equal(paperName('XYZ','xyz.US','N/A',null,123,'�','—'),'')
+  assert.equal(paperName('XYZ','Example Inc.', '  示例公司  '),'示例公司')
+})
+
+test('推送已有价格时可批量补齐名称，备用源不覆盖实时价且不会逐秒查询',async t=>{
+  const calls:string[]=[]
+  const service=new PaperService(dir(t),async url=>{
+    calls.push(url)
+    if(url.includes('gtimg')) return 'v_usCOST="200~开市客~COST~200~198";'
+    return sina('COST',100,99)+'\n'+sina('NFLX',70,69)
+  },{watch:()=>{},stop:()=>{},latest:(id,time)=>({id,time,price:123,prev:120})})
+  service.save({positions:[{symbol:'COST',shares:1},{symbol:'NFLX',shares:2}]})
+  const first=await service.tick(now)
+  assert.equal(first.quotes.NFLX.name,'奈飞')
+  assert.equal(first.quotes.COST.name,'开市客')
+  assert.equal(first.quotes.COST.price,123)
+  assert.equal(first.quotes.COST.source,'Yahoo')
+  assert.equal(calls.length,2)
+  assert.match(calls[1],/q=usCOST$/)
+  assert.equal((await service.tick(now+1000)).quotes.COST.name,'开市客')
+  assert.equal(calls.length,2)
+  service.stop()
+})
+
+test('盘前历史元数据可以单独提供公司名，同一股票的代码占位不擦除已有名称',async t=>{
+  const service=new PaperService(dir(t),async url=>{
+    if(url.includes('yahoo'))return JSON.stringify({chart:{result:[{meta:{symbol:'XYZ',shortName:'XYZ',longName:'Example Inc.'}}]}})
+    return sina('XYZ',120,115)
+  })
+  service.save({positions:[{symbol:'XYZ',shares:1}]})
+  await service.history(preAt)
+  const first=await service.tick(preAt)
+  assert.equal(first.quotes.XYZ.name,'Example Inc.')
+  assert.equal((await service.tick(preAt+6000)).quotes.XYZ.name,'Example Inc.')
+  service.save(one)
+  assert.equal((await service.tick(now)).names?.XYZ,undefined)
+  service.stop()
+})
+
+test('休市后迟到的公司名可以补齐，价格与成交时间不变',async t=>{
+  const at=Date.parse('2026-12-19T15:00Z')
+  const service=new PaperService(dir(t),async url=>{
+    if(url.includes('yahoo'))return JSON.stringify({chart:{result:[{meta:{symbol:'XYZ',shortName:'Example Corp.'}}]}})
+    return sina('XYZ',90,91)
+  })
+  service.save({positions:[{symbol:'XYZ',shares:5}]})
+  const first=await service.tick(at)
+  await service.history(at)
+  const next=await service.tick(at+1000)
+  assert.equal(next.names?.XYZ,'Example Corp.')
+  assert.equal(next.quotes.XYZ.time,first.quotes.XYZ.time)
+  assert.equal(next.quotes.XYZ.price,90)
+  service.stop()
+})
+
+test('代码不匹配的名称不采纳，补名失败不会每秒重试',async t=>{
+  let requests=0
+  const service=new PaperService(dir(t),async url=>{
+    if(url.includes('yahoo'))return JSON.stringify({chart:{result:[{meta:{symbol:'OTHER',shortName:'Wrong name'}}]}})
+    requests++
+    return ''
+  },{watch:()=>{},stop:()=>{},latest:(id,time)=>({id,time,price:25,prev:22})})
+  service.save({positions:[{symbol:'XYZ',shares:5}]})
+  await service.history(now)
+  for(let i=0;i<8;i++){
+    const tape=await service.tick(now+i*1000)
+    assert.equal(tape.names?.XYZ,undefined)
+    assert.equal(tape.quotes.XYZ.price,25)
+  }
+  assert.equal(requests,2)
+  service.stop()
 })

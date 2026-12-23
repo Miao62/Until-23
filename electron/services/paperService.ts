@@ -2,7 +2,7 @@ import type { PaperStream } from './paperStream'
 import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { readMinuteBars } from '../../src/shared/minuteBars'
-import { exampleBook, paperWindow, stock, validateAccount, type History, type PaperAccount, type Print, type Rates, type Tape, type PaperSession } from '../../src/shared/paperAccount'
+import { exampleBook, paperName, paperWindow, stock, validateAccount, type History, type PaperAccount, type Print, type Rates, type Tape, type PaperSession } from '../../src/shared/paperAccount'
 
 type FetchData = (url: string, signal: AbortSignal, referer?: string) => Promise<string>
 type Instrument = ReturnType<typeof stock>
@@ -61,6 +61,7 @@ export function parseTape(text: string, assets: Instrument[], from: '新浪' | '
   const primary = from === '新浪'
   const ids = new Map(assets.map(a => [primary ? a.sina : tencent(a), a]))
   const quotes: Record<string, Print> = {}
+  const names: Record<string, string> = {}
   const rates: Rates = {}
   for (const line of text.split(/\r?\n/)) {
     const m = /^(?:var hq_str_|v_)([\w.]+)="([^"]+)"/.exec(line.trim())
@@ -71,12 +72,13 @@ export function parseTape(text: string, assets: Instrument[], from: '新浪' | '
     if (primary && code === 'fx_shkdcny' && +fields[8] > .1 && +fields[8] < 3) rates.hkdCny = +fields[8]
     const a = ids.get(code)
     if (!a) continue
+    const name = paperName(a.symbol, fields[primary ? 0 : 1])
+    if (name) names[a.symbol] = name
     const price = +fields[primary ? 1 : 3]
     const prev = +fields[primary ? 26 : 4]
     if (!valid(price) || !valid(prev)) continue
     const time = timeOf(fields[primary ? 3 : 30] ?? '', !primary)
-    const name = fields[primary ? 0 : 1] || a.symbol
-    const base: Print = { symbol: a.symbol, price, prev, name: name.slice(0, 40), time, source: from }
+    const base: Print = { symbol: a.symbol, price, prev, name: name || a.symbol, time, source: from }
     if (session === 'regular') {
       const trade = primary && now != null ? tradeAt(fields[25],now) : undefined
       // The first regular print may arrive after 09:30. Don't overwrite
@@ -90,7 +92,7 @@ export function parseTape(text: string, assets: Instrument[], from: '新浪' | '
         prev:session === 'pre' || session === 'overnight' ? price : prev}
     }
   }
-  return { rates, quotes }
+  return { rates, quotes, names }
 }
 
 // Only the saved list of symbols can be requested. Share counts stay local.
@@ -109,6 +111,15 @@ export class PaperService {
   private extendedPoll = 0
   private historySession?: PaperSession
   private chartPrices = new Map<string,Print>()
+  private names = new Map<string,string>()
+  private nextNameLookup = 0
+
+  private rememberName(symbol: string, ...candidates: unknown[]) {
+    const old = this.names.get(symbol)
+    const name = paperName(symbol, old, ...candidates)
+    if (name && name !== old) this.names.set(symbol, name)
+    return name
+  }
   constructor(dir: string, private request: FetchData, private stream?: Pick<PaperStream, 'watch' | 'latest' | 'stop'>) {
     this.file = join(dir, 'paper-account.json')
   }
@@ -132,6 +143,9 @@ export class PaperService {
     this.fxAt = 0
     this.historyExpiry = 0
     this.book = next
+    const keep = new Set(next.positions.map(p => p.symbol))
+    for (const symbol of this.names.keys()) if (!keep.has(symbol)) this.names.delete(symbol)
+    this.nextNameLookup = 0
     return next
   }
   stop() {
@@ -188,20 +202,28 @@ export class PaperService {
       }
     }
     const canPoll = now >= this.pollAfter && (!extended || now >= this.extendedPoll)
-    const codes = canPoll ? assets.filter(a => !streamQuotes[a.symbol]).map(a => a.sina) : []
+    // Resolve missing labels in batches, independently of price selection.
+    // Never repeat a metadata-only lookup on the one-second quote timer.
+    const checkNames = canPoll && now >= this.nextNameLookup
+    if (checkNames) this.nextNameLookup = now + 60_000
+    const needsName = (a: Instrument) => checkNames && !this.names.has(a.symbol) && !paperName(a.symbol)
+    const codes = canPoll ? assets.filter(a => !streamQuotes[a.symbol] || needsName(a)).map(a => a.sina) : []
     if (fxDue && canPoll) codes.push('fx_susdcny','fx_shkdcny')
     if (extended && codes.length) this.extendedPoll = now + 5000
     const primary = codes.length ? await this.request('https://hq.sinajs.cn/list=' + codes.join(','), signal,
       'https://finance.sina.com.cn/').catch(() => '') : ''
     signal.throwIfAborted()
-    const { rates, quotes } = parseTape(primary, assets, '新浪', now)
+    const { rates, quotes, names } = parseTape(primary, assets, '新浪', now)
+    for (const [symbol, name] of Object.entries(names)) this.rememberName(symbol, name)
     Object.assign(quotes, streamQuotes)
-    const missed = assets.filter(a => !quotes[a.symbol])
+    const missed = assets.filter(a => !quotes[a.symbol] || needsName(a))
     if (missed.length && canPoll) {
       const raw = await this.request('https://qt.gtimg.cn/q=' + missed.map(tencent).join(','), signal,
         'https://gu.qq.com/').catch(() => '')
       signal.throwIfAborted()
-      Object.assign(quotes, parseTape(raw, missed, '腾讯', now).quotes)
+      const backup = parseTape(raw, missed, '腾讯', now)
+      for (const [symbol, name] of Object.entries(backup.names)) this.rememberName(symbol, name)
+      for (const [symbol, quote] of Object.entries(backup.quotes)) quotes[symbol] ??= quote
     }
     const waiting: string[] = []
     const missing: string[] = []
@@ -227,7 +249,8 @@ export class PaperService {
           }
         }
       }
-      if (q) quotes[a.symbol] = q
+      const name = this.rememberName(a.symbol, q?.name, p?.name)
+      if (q) quotes[a.symbol] = name && name !== q.name ? { ...q, name } : q
       if (extended && (q?.period !== session || !q.time || q.time < start)) waiting.push(a.symbol)
     }
     const hasRates = rates.hkdCny && rates.usdCny
@@ -240,7 +263,7 @@ export class PaperService {
     if (hasRates) this.fxAt = now
     else if (fxDue && canPoll) this.fxAt = now - 50000
     return this.last = {
-      open, session, waiting, quotes, rates: { ...this.last?.rates, ...rates }, missing,
+      open, session, waiting, quotes, names: Object.fromEntries(this.names), rates: { ...this.last?.rates, ...rates }, missing,
       cachedFx: fxDue ? !hasRates : this.last?.cachedFx,
       received: failed ? (this.last?.received ?? 0) : now
     }
@@ -264,6 +287,12 @@ export class PaperService {
           const raw = JSON.parse(await this.request(url, signal))
           const meta = raw?.chart?.result?.[0]?.meta
           if (signal.aborted || meta?.symbol?.toUpperCase() !== a.yahoo) continue
+          const name = this.rememberName(a.symbol, meta.shortName, meta.longName)
+          // A closed market reuses its last tape for a minute. Show metadata
+          // from a late chart response without changing the trade or its time.
+          if (name && this.last && this.last.names?.[a.symbol] !== name) {
+            this.last = {...this.last, names: {...this.last.names, [a.symbol]: name}}
+          }
           const bars = readMinuteBars('yahoo', raw, now)
           const last = bars.at(-1)
           if (!last) continue

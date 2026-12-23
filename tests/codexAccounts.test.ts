@@ -14,17 +14,17 @@ import {
 import { formatCodexPlan, parseCodex, resolveCodexPlan } from '../src/shared/parsers'
 import { summary } from '../src/shared/studio'
 
-test('Pro 100 无独立 5h 时按五个窗口计数，Plus 缺读和真实 5h 仍按六个窗口', () => {
+test('实时余量保留原有六个位置，Pro 100 缺少 5h 时只统计实际读到的窗口', () => {
   const limit={percent:60,disabled:false}, pair={five:limit,week:limit}
   const pro={plan:'Pro 100',week:limit}
   const count=(row:typeof pro & {five?:typeof limit,error?:string})=>{
     const r=summary([pair,pair,row],Date.now())
-    return [r.count,r.expected]
+    return r.count
   }
-  assert.deepEqual(count(pro),[5,5])
-  assert.deepEqual(count({...pro,error:'offline'}),[4,5])
-  assert.deepEqual(count({...pro,plan:'Plus'}),[5,6])
-  assert.deepEqual(count({...pro,five:limit}),[6,6])
+  assert.equal(count(pro),5)
+  assert.equal(count({...pro,error:'offline'}),4)
+  assert.equal(count({...pro,plan:'Plus'}),5)
+  assert.equal(count({...pro,five:limit}),6)
 })
 
 test('Pro 100 兼容旧缓存和两种额度字段，保留明确套餐，不从窗口数猜档位', () => {

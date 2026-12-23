@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { collectInsights, equivalent, priceSummary, projectWeek, speed, weekMs, type WindowUsage } from '../src/shared/tokenInsights'
 import { aggregateLedger, emptyDailyBreakdown, parseCodexRolloutJsonl, type SessionLedgerEntry } from '../src/shared/tokenUsage'
-import { readRollout } from '../electron/services/usageMeter'
+import { needsMeter, readRollout } from '../electron/services/usageMeter'
 
 const now=Math.floor(Date.now()/1000)*1000
 const reset=now+86400000
@@ -55,21 +55,67 @@ test('旧账本只折算拆分明确的输入和输出，不用未知单价填�
 })
 const read=(percent:number,end=reset)=>({week:{percent,disabled:false,reset:end},at:now})
 const w:WindowUsage={at:now-120000,reset,group:'codex',tokens:1200,covered:900,usd:2}
-test('Pro 100 与 Plus 的重置相隔 15 分钟时独立推算，API 等值不乘套餐系数',()=>{
+function snapshots(plan:string,values:number[],tokens=1200,usd=2,end=reset):WindowUsage[]{
+  return values.map((usedPct,i)=>({...w,at:now-(values.length-i)*60000,plan,usedPct,
+    tokens,covered:tokens,usd,reset:end}))
+}
+test('Pro 100 和 Plus 按各自连续区间独立推算，跳变和未完成的尾段不压低预测',()=>{
   const later=reset+900000
-  const rows=[{...w,reset:later,tokens:900,usd:1},w]
-  const pro=projectWeek(rows,'codex',{...read(75),plan:'Pro 100'},now,true)!
-  const plus=projectWeek(rows,'codex',{...read(50,later),plan:'Plus'},now,true)!
-  assert.deepEqual([pro.used,pro.tokens,pro.usd],[1200,3600,6])
-  assert.deepEqual([plus.used,plus.tokens,plus.usd],[900,900,1])
+  const proRows=snapshots('Pro 100',[1,2,3,4,5,6,7,19,35,36],12000,8)
+  const rows=[...proRows,...snapshots('Plus',[42,43,44,45,46],2400,1,later),
+    ...snapshots('Plus',[1,2,3,4],2000000,100)].reverse()
+  const pro=projectWeek(rows,'codex',{...read(63),plan:'Pro 100'},now,true)!
+  const plus=projectWeek(rows,'codex',{...read(54,later),plan:'Plus'},now,true)!
+  assert.deepEqual([pro.used,pro.sample?.points,pro.tokens,pro.usd],[120000,5,756000,504])
+  assert.deepEqual([plus.used,plus.tokens,plus.usd],[12000,129600,54])
+  assert.equal(pro.tokens,projectWeek(proRows.slice(0,7),'codex',{...read(63),plan:'Prolite'},now,true)?.tokens)
+})
+test('周额度需要完整区间，遇到断档、读数回退和不明套餐不借用数据',()=>{
+  const plan='Pro 100'
+  const readPro=(rows:WindowUsage[])=>projectWeek(rows,'codex',{...read(40),plan},now,true)!
+  const rows=snapshots(plan,[1,2,3,4])
+  assert.equal(readPro(rows.slice(0,3)).reason,'等待连续读数')
+  assert.equal(readPro(rows.map((p,i)=>i<2 ? {...p,at:p.at-3600000} : p)).tokens,undefined)
+  assert.equal(readPro(snapshots(plan,[10,11,12,10,11])).tokens,undefined)
+  assert.equal(readPro(snapshots('',[1,2,3,4])).tokens,undefined)
+  const unpriced=readPro(rows.map(p=>({...p,covered:0,usd:0})))
+  assert.equal(unpriced.tokens,48000)
+  assert.equal(unpriced.usd,undefined)
+  const incomplete=readPro(rows.map((p,i)=>i===2?{...p,tokens:3600,covered:1800,usd:4}:p))
+  assert.deepEqual([incomplete.sample?.covered,incomplete.tokens,incomplete.usd],[3000,96000,120])
+})
+test('同一分钟多个百分点保留顺序，旧记录一次性补读且不重复记账',t=>{
+  const dir=mkdtempSync(join(tmpdir(),'until-week-'))
+  t.after(()=>rmSync(dir,{recursive:true,force:true}))
+  const file=join(dir,'rollout.jsonl')
+  const event=(i:number)=>line((i+1)*1000,now-8000+i*1000)
+    .replace('"primary":{','"plan_type":"prolite","secondary":{"used_percent":'+i+',')
+  writeFileSync(file,event(0)+event(1)+event(2))
+  const old=entry(readRollout(file,key,now))
+  old.meter=old.meter!.map(([t,m,n,i,c,o,r])=>[t,m,n,i,c,o,r])
+  assert.equal(needsMeter(old),true)
+  appendFileSync(file,event(3))
+  const updated=entry(readRollout(file,key,now,old))
+  assert.equal(needsMeter(updated),false)
+  assert.equal(updated.totalTokens,4000)
+  const data=collectInsights([updated],now)
+  assert.deepEqual(data.windows.map(p=>p.usedPct),[0,1,2,3])
+  assert.ok(data.windows.every(p=>p.plan==='Pro 100'))
+  const p=projectWeek(data.windows,'codex',{...read(97),plan:'Pro 100'},now,true)!
+  assert.equal(p.tokens,97000)
+  assert.ok(Math.abs(p.usd!-equivalent(key,[29100,48500,19400])!)<1e-9)
+  assert.equal(speed(data,'codex',now,60).burn,4000)
 })
 test('多账号只使用本周且重置时间匹配的样本，不串账号，不混入共享组',()=>{
   const rows=[w,{...w,at:reset-weekMs-1000},{...w,reset:0},{...w,reset:reset+86400000},{...w,at:now+5}]
   const p=projectWeek(rows,'codex',read(60),now,true)!
-  assert.deepEqual([p.used,p.tokens,p.amount,p.usd,p.covered],[1200,1800,2,3,900])
+  assert.deepEqual([p.used,p.tokens,p.amount,p.usd,p.covered],[1200,undefined,2,undefined,900])
+  assert.equal(p.reason,'等待连续读数')
+  const agy=projectWeek([{...w,group:'gemini'}],'gemini',read(60),now)!
+  assert.deepEqual([agy.tokens,agy.usd],[1800,3])
   assert.equal(projectWeek(rows,'gemini',read(60),now)?.tokens,undefined)
   assert.equal(projectWeek(rows,'codex',read(60),now,true,true)?.tokens,undefined)
-  assert.equal(projectWeek([{...w,reset:0}],'codex',read(50),now,false)?.tokens,1200)
+  assert.equal(projectWeek([{...w,reset:0}],'codex',read(50),now,false)?.used,1200)
   assert.equal(projectWeek([{...w,covered:0,usd:0}],'codex',read(50),now)?.usd,undefined)
 })
 test('已重置、读数异常和样本不足不外推，额度耗尽显示零',()=>{

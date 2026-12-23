@@ -1,4 +1,5 @@
 import type { Reading } from './studio'
+import { formatCodexPlan } from './parsers'
 import type { SessionLedgerEntry, TokenSource, TokenSourceFilter } from './tokenUsage'
 
 // All amounts below use published standard short-context USD rates per 1M tokens.
@@ -18,10 +19,10 @@ export function priceId(model:string) {
 }
 export type Group = 'codex'|'gemini'|'claude'
 export type Parts = [input:number, cache:number, output:number]
-export type Sample = [time:number, model:string, tokens:number, input:number, cache:number, output:number, reset?:number]
+export type Sample = [time:number, model:string, tokens:number, input:number, cache:number, output:number, reset?:number, usedPct?:number|null, plan?:string]
 export type LivePoint = [at:number, tokens:number, output:number]
 export type PriceRow = {source:TokenSource; day:string; model:string; parts:Parts}
-export type WindowUsage = {at:number;group:Group;reset:number;tokens:number;covered:number;usd:number}
+export type WindowUsage = {at:number;group:Group;reset:number;tokens:number;covered:number;usd:number;usedPct?:number|null;plan?:string}
 export type InsightData = {bills:PriceRow[]; recent:Record<TokenSource,LivePoint[]>; windows:WindowUsage[]}
 export const weekMs = 7*86400000
 
@@ -66,21 +67,22 @@ export function collectInsights(entries:SessionLedgerEntry[],now:number):Insight
         for(let i=0;i<3;i++)b.parts[i]+=p[i]
       }
     }
-    for(const [time,model,tokens,input,cache,output,reset=0] of entry.meter??[]){
+    for(const [time,model,tokens,input,cache,output,reset=0,usedPct,plan] of entry.meter??[]){
       if(time>now || time<now-weekMs || tokens<=0)continue
       if(time>=now-300000)recent[source].push([time,tokens,output])
       const group=groupOf(source,model)
       if(!group)continue
-      const at=Math.floor(time/60000)*60000
-      const key=group+'|'+reset+'|'+at
+      const minute=Math.floor(time/60000)
+      const key=[group,reset,minute,plan,usedPct].join('|')
       let w=windows.get(key)
-      if(!w){w={at,group,reset,tokens:0,covered:0,usd:0};windows.set(key,w)}
+      if(!w){w={at:time,group,reset,usedPct,plan,tokens:0,covered:0,usd:0};windows.set(key,w)}
+      w.at=Math.min(w.at,time)
       w.tokens+=tokens
       const amount=equivalent(model,[input,cache,output])
       if(amount!=null){w.usd+=amount;w.covered+=input+cache+output}
     }
   }
-  return {bills:[...bills.values()],recent,windows:[...windows.values()]}
+  return {bills:[...bills.values()],recent,windows:[...windows.values()].sort((a,b)=>a.at-b.at)}
 }
 
 export function priceSummary(data:InsightData|undefined,source:TokenSourceFilter,from='',until='9999') {
@@ -119,26 +121,70 @@ export function speed(data:InsightData|undefined,source:TokenSourceFilter,now:nu
   return {bars,burn:tokens*60/seconds,tps:output/seconds,last,output,tokens}
 }
 
+// A percentage is a snapshot of shared usage. Measure only intervals bounded
+// by two observed advances. The first and last partial buckets, long gaps and
+// discrete jumps have no reliable local cost and must not dilute the rate.
+function measuredUsage(rows:WindowUsage[]){
+  let prev:WindowUsage|undefined, tracking=false
+  let tokens=0,usd=0,covered=0
+  const sample={points:0,tokens:0,usd:0,covered:0}
+  for(const row of rows){
+    const pct=row.usedPct
+    const step=pct==null || prev?.usedPct==null ? NaN : pct-prev.usedPct
+    const gap=!prev || row.at-prev.at>30*60000 || row.reset!==prev.reset || row.plan!==prev.plan
+    if(gap || !Number.isFinite(step) || step<0 || step>1.000001){
+      tracking=false
+    }else if(step>0){
+      if(tracking && tokens>0){
+        sample.points+=step
+        sample.tokens+=tokens
+        sample.usd+=usd
+        sample.covered+=covered
+      }
+      tracking=true
+      tokens=usd=covered=0
+    }
+    if(tracking){
+      tokens+=row.tokens
+      usd+=row.usd
+      covered+=row.covered
+    }
+    prev=row
+  }
+  return sample
+}
+
 export function projectWeek(windows:WindowUsage[],group:Group,reading:Reading,now:number,multiple=false,ambiguous=false) {
   const week=reading.week, reset=week?.reset, left=week?.percent
   if(reading.error || reading.unbound || !week || week.disabled || left==null ||
      !Number.isFinite(left) || left<0 || left>100 || (reset!=null && (!Number.isFinite(reset)||reset<=now)))return
   const result={left,reset,tokens:undefined as number|undefined,usd:undefined as number|undefined,
-    used:0,amount:0,covered:0,reason:'',unmatched:0}
+    used:0,amount:0,covered:0,reason:'',unmatched:0,sample:undefined as ReturnType<typeof measuredUsage>|undefined}
   if(!reset || reset>now+weekMs+120000){result.reason='缺少有效周期';return result}
   if(ambiguous){result.reason='重置时间重叠';return result}
+  const plan=formatCodexPlan(reading.plan)
+  const matched:WindowUsage[]=[]
   for(const p of windows){
     if(p.group!==group || p.at<reset-weekMs || p.at>=reset || p.at>now) continue
-    if(group==='codex' && (p.reset ? Math.abs(p.reset-reset)>120000 : multiple)){
-      result.unmatched+=p.tokens
-      continue
+    if(group==='codex'){
+      if((p.reset ? Math.abs(p.reset-reset)>120000 : multiple) || (plan && p.plan && p.plan!==plan)){
+        result.unmatched+=p.tokens
+        continue
+      }
+      if(p.reset && (!plan || plan===p.plan))matched.push(p)
     }
     result.used+=p.tokens;result.amount+=p.usd;result.covered+=p.covered
   }
   if(left===0){result.tokens=0;result.usd=0;return result}
   if(reading.at && now-reading.at>15*60000){result.reason='请刷新额度';return result}
   if(100-left<1 || !result.used){result.reason=100-left<1?'待用满 1%':'等待本期样本';return result}
-  // Ratio against the measured weekly percentage, not a subscription balance.
+  if(group==='codex'){
+    const sample=result.sample=measuredUsage(matched.sort((a,b)=>a.at-b.at))
+    if(sample.points<2-1e-6){result.reason='等待连续读数';return result}
+    result.tokens=sample.tokens*left/sample.points
+    if(sample.covered)result.usd=sample.usd*left/sample.points
+    return result
+  }
   const ratio=left/(100-left)
   result.tokens=result.used*ratio
   if(result.covered)result.usd=result.amount*ratio

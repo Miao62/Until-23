@@ -42,7 +42,13 @@ export class UsageWatch {
 }
 
 export function needsMeter(entry?:SessionLedgerEntry) {
-  if(!entry || entry.meter)return false
+  if(!entry)return false
+  // Older Codex samples only stored the reset timestamp. Rebuild recent
+  // samples once, even if the file hasn't changed since the upgrade.
+  if(entry.meter){
+    const cutoff=Date.now()-weekMs
+    return entry.source==='codex' && entry.meter.some(row=>row.length<9 && row[0]>=cutoff)
+  }
   if(entry.updatedAt>=Date.now()-weekMs-86400000)return true
   return Object.values(entry.daily).some(d=>!d.priced && Object.keys(d.models).length>1)
 }
@@ -61,7 +67,7 @@ export function readRollout(file:string,model:string,fallback:number,previous?:S
   try{
     const stat=fstatSync(fd)
     const old=previous?.cursor
-    const resume=old && previous && !previous.unsplitTokens && old.size>0 && old.size<stat.size &&
+    const resume=old && previous && !needsMeter(previous) && !previous.unsplitTokens && old.size>0 && old.size<stat.size &&
       stat.birthtimeMs===old.created && fingerprint(fd,old.size)===old.tail
     let offset=resume ? old.size : 0
     const buf=Buffer.allocUnsafe(512*1024)

@@ -18,6 +18,7 @@ export interface Print {
 }
 export interface Tape {
   quotes: Record<string, Print>
+  names?: Record<string, string>
   rates: Rates
   received: number
   session?: PaperSession
@@ -29,6 +30,30 @@ export interface Tape {
 export type Point = { time: number; value: number }
 export type History = Record<string, Point[]>
 export const PAPER_LIMIT = 80
+
+// Some feeds send only a ticker. Keep the demo labels and common local names
+// available even when the first event is a price-only stream update.
+const localNames = new Map(Object.entries({
+  AAPL: '苹果', NVDA: '英伟达', MSFT: '微软', TSLA: '特斯拉', NFLX: '奈飞',
+  AMZN: '亚马逊', META: 'Meta 平台', GOOGL: '谷歌', GOOG: '谷歌', AMD: '超威半导体',
+  INTC: '英特尔', TSM: '台积电', AVGO: '博通', ORCL: '甲骨文', QCOM: '高通'
+}))
+
+export function paperName(symbol: string, ...values: unknown[]): string {
+  const local = localNames.get(symbol)
+  if (local) return local
+  let fallback = ''
+  for (const value of values) {
+    if (typeof value !== 'string') continue
+    const name = value.trim().replace(/\s+/g, ' ').slice(0, 96)
+    const code = name.toUpperCase().replace(/^US\./, '').replace(/\.US$/, '').replace('-', '.')
+    if (!name || code === symbol || /^(?:美股|N\/A|NULL|UNKNOWN|--?|—)$/i.test(name) ||
+      name.includes('�') || !/\p{L}/u.test(name)) continue
+    if (/\p{Script=Han}/u.test(name)) return name
+    fallback ||= name
+  }
+  return fallback
+}
 
 // This allocation exists only as a starter. It never reads the ETF book.
 export const exampleBook: PaperAccount = {

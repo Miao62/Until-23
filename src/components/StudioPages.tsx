@@ -3,8 +3,7 @@ import { motion } from 'framer-motion'
 import { Activity, ArrowDownToLine, ArrowUpRight, Clipboard, Copy, ExternalLink, FolderOpen, GitBranch, GitCommitHorizontal, Globe2, LoaderCircle, MessageCircle, Pause, Play, Plus, RefreshCw, Send, ShieldCheck, Square, Terminal, Trash2, UploadCloud } from 'lucide-react'
 import { quotaBrands } from '../shared/brands'
 import { formatAccountReset, type CodexAccountReading } from '../shared/codexAccounts'
-import { formatCodexPlan } from '../shared/parsers'
-import { codexWeeklyOnly, members, percent, summary, usable, type Command, type Limit, type Studio, type Member, type Message } from '../shared/studio'
+import { members, percent, summary, usable, type Command, type Limit, type Studio, type Member, type Message } from '../shared/studio'
 import type { TokenSourceFilter } from '../shared/tokenUsage'
 import { duration } from '../shared/time'
 import { TokenAchievements } from './TokenAchievements'
@@ -221,11 +220,11 @@ export const QuotaPage = memo(function QuotaPage({ studio: s, send }: { studio: 
       <>
         <motion.section className={'quota-hero' + (lowWarn ? ' is-warn' : '') + (q.busy ? ' is-busy' : '')} initial={{ opacity: 0, y: 6 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.22, ease: EASE_OUT }}>
           <div><span className="hero-kicker"><Activity size={14} />额度总览</span><h2>{total.label}</h2></div>
-          <div className="hero-count"><small>已同步窗口</small><b>{total.count}<em> / {total.expected}</em></b></div>
+          <div className="hero-count"><small>已同步窗口</small><b>{total.count}<em> / 6</em></b></div>
         </motion.section>
         <div className="quota-grid">{members.map((m, i) => {
           const r = q.rows[i], brand = quotaBrands[m.brand]
-          const subLabel = ['Antigravity', 'Antigravity · 共享组', ['Codex',formatCodexPlan(r.plan)].filter(Boolean).join(' · ')][i]
+          const subLabel = ['Antigravity', 'Antigravity · 共享组', 'Codex'][i]
           return <motion.section
             className={'quota-card brand-' + m.brand}
             key={m.alias}
@@ -241,7 +240,7 @@ export const QuotaPage = memo(function QuotaPage({ studio: s, send }: { studio: 
                 <p>{subLabel}</p>
               </div>
             </header>
-            <Metric empty={i===2 && codexWeeklyOnly(r) ? '与 ChatGPT 共享周额度，无单独 5 小时限制' : r.at ? undefined : r.error ? '暂无读数' : '等待读取'} label="5 小时剩余" limit={r.five} now={now} />
+            <Metric empty={r.at ? undefined : r.error ? '暂无读数' : '等待读取'} label="5 小时剩余" limit={r.five} now={now} />
             <Metric empty={r.at ? undefined : r.error ? '暂无读数' : '等待读取'} label="周额度剩余" limit={r.week} now={now} />
             <footer title={r.error || '客户端连接状态'}>
               <Mark color={r.error ? 'warning' : r.at ? 'ok' : 'quiet'} />
@@ -313,7 +312,7 @@ function CodexAccountSlot({
       <div className={'codex-bar-row' + (fiveVal !== undefined && fiveVal <= 10 ? ' is-low' : '')}>
         <span>5h</span>
         <div className="codex-bar-track"><i className={fivePct > 0 ? 'has-tip' : ''} style={{ width: fivePct + '%' }} /></div>
-        <b>{codexWeeklyOnly(acc) ? '按周' : percent(fiveVal)}</b>
+        <b>{percent(fiveVal)}</b>
         <time title={acc.five?.reset ? new Date(acc.five.reset).toLocaleString() : undefined}>{fiveReset}</time>
       </div>
       <div className={'codex-bar-row' + (weekVal !== undefined && weekVal <= 10 ? ' is-low' : '')}>

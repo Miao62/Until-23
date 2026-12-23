@@ -47,7 +47,8 @@ function Pricing({bill,total,scope,onClose}:{bill:ReturnType<typeof priceSummary
       {bill.discount>0 && <p className="ach-discount">按同一输入单价比较，读取缓存约节省 <b>{dollars(bill.discount)}</b>。</p>}
       <h3>速度与周余量怎么算</h3>
       <p>总消耗包含输入、缓存和输出。速度按最近窗口的本机记录平均计算，客户端通常在生成结束后批量记账。每根柱表示一个时间段的新增用量。</p>
-      <p>仅周余量百分比和重置时间来自客户端。剩余量按本机本周期用量 × 剩余百分比 ÷ 已用百分比估算。多账号仅匹配同一重置时间的 Codex 记录。切换模型、跨设备使用或记录不完整会影响估算。</p>
+      <p>周剩余百分比和重置时间来自客户端。Codex 按套餐和重置时间匹配本周记录，只用连续读数之间的完整区间，跳过断档和大幅跳变。每消耗 1 个百分点对应的平均 Token 和 API 等值，分别乘以剩余百分点。累计观察不足 2 个百分点时暂不推算。</p>
+      <p>Antigravity 根据本机本期用量与已用百分比推算。共享用量、模型和缓存比例的变化都会影响结果。美元仅计入能可靠折算的部分。</p>
     </div>
   </dialog>
 }
@@ -72,7 +73,7 @@ function ResetList({usage,quota,accounts,source,now,brands}:Props){
   return <section className="ach-resets ach-card">
     <header><h2><CalendarClock size={16}/>周重置</h2>
       <span className="ach-note">本地时间 · 余量按本期用量估算</span></header>
-    <div className="ach-grid ach-th"><span>模型</span><span>周额度剩余</span><span>下一次重置</span><span>预计剩余 Token</span><span>API 等值</span><span/></div>
+    <div className="ach-grid ach-th"><span>模型</span><span>周额度剩余</span><span>下一次重置</span><span>预计剩余 Token</span><span>预计剩余等值</span><span/></div>
     {rows.map(({key,group,active,row,estimate:w},index)=>{
       const open=detail===key
       const end=w?.reset
@@ -97,7 +98,12 @@ function ResetList({usage,quota,accounts,source,now,brands}:Props){
             <span>已折算 <b>{w.covered ? dollars(w.amount):'—'}</b></span>
             {!!w.used && <span>价格覆盖 {percent(Math.min(100,w.covered*100/w.used))}</span>}
             {row.at && <span>额度采于 {hm.format(row.at)}</span>}
-            <p>{w.reason ? w.reason+'，暂不推算。' : '按本期使用比例推算，非固定配额。'}
+            {w.sample && w.tokens!=null && w.sample.points>0 && <p className="ach-basis">
+              有效样本 <b>{Number(w.sample.points.toFixed(2))} 个百分点</b> · 每 1% 约 <b>{compact(w.sample.tokens/w.sample.points)} Token</b>
+              {!!w.sample.covered && <> · API 等值 <b>{dollars(w.sample.usd/w.sample.points)}</b>（样本计价覆盖 {percent(Math.min(100,w.sample.covered*100/w.sample.tokens))}）</>}
+            </p>}
+            <p>{w.reason ? w.reason==='等待连续读数'?'累计观察到至少 2 个百分点的连续变化后显示估算。':w.reason+'，暂不推算。'
+              : group==='codex' ? (w.left ? '已排除断档和额度跳变。' : '本周额度已用尽。') : '按本期使用比例推算，非固定配额。'}
               {plan==='Pro 100'?'ChatGPT 与 Codex 共享周额度。这里只统计本机 Codex 用量，其他端的消耗会影响估算。':
                 group==='codex'?'只计入本机可归属该周期的 Codex 记录。':group==='claude'?'按 Antigravity 共享组的本机用量估算。':'按本机 Gemini 用量估算。'}
               {index===0 && end && w.tokens!=null ? '到重置前平均每天约可用 '+compact(w.tokens/Math.max(1,(end-now)/86400000))+' Token。':''}</p>
