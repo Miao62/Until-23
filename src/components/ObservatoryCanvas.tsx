@@ -5,13 +5,21 @@ import { dial, dialPoint, radians, ticks } from './dialGeometry'
 type MotionState = 'hidden' | 'still' | 'live'
 
 // Visibility and motion preference can both change while the view is mounted.
-export function watchMotion(change: (state: MotionState) => void) {
+export function watchMotion(change: (state: MotionState) => void, target?: Element | null) {
   const media = window.matchMedia('(prefers-reduced-motion: reduce)')
-  const sync = () => change(document.hidden ? 'hidden' : media.matches ? 'still' : 'live')
+  let visible = true
+  const sync = () => change(document.hidden || !visible ? 'hidden' : media.matches ? 'still' : 'live')
+  const observer = target ? new IntersectionObserver(([entry]) => {
+    if (visible === entry.isIntersecting) return
+    visible = entry.isIntersecting
+    sync()
+  }) : undefined
+  if (target) observer?.observe(target)
   document.addEventListener('visibilitychange', sync)
   media.addEventListener('change', sync)
   sync()
   return () => {
+    observer?.disconnect()
     document.removeEventListener('visibilitychange', sync)
     media.removeEventListener('change', sync)
   }
@@ -29,7 +37,12 @@ type Surface = {
 }
 type Paint = (dt: number, still: boolean) => void
 
-function mountCanvas(canvas: HTMLCanvasElement, getInterval: () => number, prepare: (surface: Surface) => Paint) {
+function mountCanvas(
+  canvas: HTMLCanvasElement,
+  getInterval: () => number,
+  prepare: (surface: Surface) => Paint,
+  pause?: () => void
+) {
   const ctx = canvas.getContext('2d')
   if (!ctx) return
   const shell = canvas.closest<HTMLElement>('.shell') ?? document.documentElement
@@ -41,6 +54,7 @@ function mountCanvas(canvas: HTMLCanvasElement, getInterval: () => number, prepa
   const cancel = () => {
     cancelAnimationFrame(raf)
     window.clearTimeout(timer)
+    pause?.()
     last = 0
   }
   const frame = () => {
@@ -79,6 +93,7 @@ function mountCanvas(canvas: HTMLCanvasElement, getInterval: () => number, prepa
     frame()
   }
   const ro = new ResizeObserver(([entry]) => {
+    if (w === entry.contentRect.width && h === entry.contentRect.height && dpr === Math.min(2, window.devicePixelRatio || 1)) return
     w = entry.contentRect.width
     h = entry.contentRect.height
     refresh()
@@ -86,7 +101,7 @@ function mountCanvas(canvas: HTMLCanvasElement, getInterval: () => number, prepa
   ro.observe(canvas)
   const theme = new MutationObserver(refresh)
   theme.observe(shell, { attributes: true, attributeFilter: ['data-skin'] })
-  const unwatch = watchMotion(next => { state = next; refresh() })
+  const unwatch = watchMotion(next => { state = next; refresh() }, canvas)
   return () => { unwatch(); ro.disconnect(); theme.disconnect(); cancel() }
 }
 
@@ -263,6 +278,13 @@ export const StarTrailsCanvas = memo(function StarTrailsCanvas({
         const isNight = atmosphere === 'night' || atmosphere === 'rest'
         const milkyWay = !light ? buildMilkyWayLayer(w, h, tip, accent, info) : null
         const count = sky.stars.length
+        const ribbonY = h * 0.46
+        const waveGrad = ctx.createLinearGradient(0, ribbonY - 40, w, ribbonY + 30)
+        waveGrad.addColorStop(0, 'transparent')
+        waveGrad.addColorStop(0.28, atmosphere === 'dusk' ? accent : info)
+        waveGrad.addColorStop(0.55, accent)
+        waveGrad.addColorStop(0.82, atmosphere === 'dusk' ? tip : info)
+        waveGrad.addColorStop(1, 'transparent')
 
         return (dt, still) => {
           if (!still) {
@@ -284,14 +306,6 @@ export const StarTrailsCanvas = memo(function StarTrailsCanvas({
           // 2) Subtle atmospheric airglow ribbon undulating gracefully above the alpine ridge
           if (!light) {
             ctx.save()
-            const ribbonY = h * 0.46
-            const waveGrad = ctx.createLinearGradient(0, ribbonY - 40, w, ribbonY + 30)
-            waveGrad.addColorStop(0, 'transparent')
-            waveGrad.addColorStop(0.28, atmosphere === 'dusk' ? accent : info)
-            waveGrad.addColorStop(0.55, accent)
-            waveGrad.addColorStop(0.82, atmosphere === 'dusk' ? tip : info)
-            waveGrad.addColorStop(1, 'transparent')
-
             ctx.beginPath()
             ctx.moveTo(0, ribbonY)
             for (let i = 0; i <= 16; i++) {
@@ -478,6 +492,77 @@ const trailAngle = radians(19)
 const tail = new Path2D()
 tail.arc(0, 0, dial.orbit, -Math.PI / 2 - trailAngle, -Math.PI / 2)
 
+// Keep the 60-second glide on the compositor. Only the 19-degree tail,
+// glow and watch bead rotate, not a full dial-sized texture. The minute
+// track, tick reflections and particles retain their original paint code.
+function drawSweep(ctx: CanvasRenderingContext2D, trailInk: CanvasGradient, glow: CanvasGradient, tip: string, over: boolean) {
+  ctx.save()
+  ctx.globalAlpha = over ? 0.48 : 0.78
+  ctx.strokeStyle = trailInk
+  ctx.lineWidth = 0.95
+  ctx.stroke(tail)
+  ctx.fillStyle = glow
+  ctx.fillRect(-4.5, -dial.orbit - 4.5, 9, 9)
+  ctx.fillStyle = tip
+  ctx.beginPath()
+  ctx.arc(0, -dial.orbit, 1.1, 0, Math.PI * 2)
+  ctx.fill()
+  ctx.restore()
+}
+
+function sweepSprite(el: HTMLCanvasElement, scale: number, trailInk: CanvasGradient,
+  glow: CanvasGradient, tip: string) {
+  if (!(scale > 0) || !el.animate) return
+  const brush = el.getContext('2d')
+  if (!brush) return
+  // The painted arc occupies [-39, 4.5] × [-124, -112] in dial coordinates.
+  // Keep a little padding for antialiasing, and pivot about the actual dial center.
+  const width = 52, height = 17, pivotX = 46, pivotY = 126
+  const w = width * scale, h = height * scale
+  const ox = pivotX * scale, oy = pivotY * scale
+  // Oversample this small rotating surface to keep subpixel strokes sharp.
+  const density = Math.min(4, window.devicePixelRatio * 2)
+  el.width = Math.ceil(w * density)
+  el.height = Math.ceil(h * density)
+  Object.assign(el.style, {
+    position: 'absolute', pointerEvents: 'none',
+    left: 'calc(50% - ' + ox + 'px)',
+    top: 'calc(50% - ' + (oy - (dial.cy - dial.height / 2) * scale) + 'px)',
+    width: w + 'px', height: h + 'px', transformOrigin: ox + 'px ' + oy + 'px'
+  })
+  brush.scale(el.width / w, el.height / h)
+  brush.translate(ox, oy)
+  brush.scale(scale, scale)
+  let animation: Animation | undefined, checked = 0, previous: boolean | undefined
+  return {
+    update(now: number, over: boolean) {
+      if (over !== previous) {
+        brush.clearRect(-pivotX, -pivotY, width, height)
+        drawSweep(brush, trailInk, glow, tip, over)
+        previous = over
+      }
+      if (!animation || animation.playState === 'idle') {
+        el.hidden = false
+        animation = el.animate([{ transform: 'rotate(0turn)' }, { transform: 'rotate(1turn)' }],
+          { duration: 60000, iterations: Infinity })
+        animation.currentTime = now % 60000
+        checked = now
+      } else if (now < checked || now - checked >= 1000) {
+        // Resume and manual wall-clock changes can shift the document timeline.
+        const time = Number(animation.currentTime ?? 0)
+        const offset = (time % 60000 - now % 60000 + 90000) % 60000 - 30000
+        if (Math.abs(offset) > 40) animation.currentTime = now % 60000
+        checked = now
+      }
+    },
+    stop() {
+      el.hidden = true
+      animation?.cancel()
+      animation = undefined
+    }
+  }
+}
+
 export const DialKineticCanvas = memo(function DialKineticCanvas(props: {
   shownElapsed: number
   arriving: boolean
@@ -485,6 +570,7 @@ export const DialKineticCanvas = memo(function DialKineticCanvas(props: {
   focusProgress?: number
 }) {
   const ref = useRef<HTMLCanvasElement>(null)
+  const sweep = useRef<HTMLCanvasElement>(null)
   const values = useRef(props)
   values.current = props
 
@@ -494,7 +580,11 @@ export const DialKineticCanvas = memo(function DialKineticCanvas(props: {
     const motes: Mote[] = []
     let emission = 0
 
-    return mountCanvas(canvas, () => 0, ({ ctx, w, h, tip, accent, arcEnd, light }) => {
+    let sprite: ReturnType<typeof sweepSprite>
+    // The minute/focus rings, tick reflections and motes share one ~60 Hz surface.
+    // The second hand and opening sweep always run at native refresh rate.
+    const interval = () => (!sprite || values.current.arriving ? 0 : 16)
+    return mountCanvas(canvas, interval, ({ ctx, w, h, tip, accent, arcEnd, light }) => {
       const parent = getComputedStyle(canvas.parentElement!)
       const scale = Math.min(parseFloat(parent.width) / dial.width, parseFloat(parent.height) / dial.height)
       const trailInk = ctx.createLinearGradient(
@@ -508,6 +598,7 @@ export const DialKineticCanvas = memo(function DialKineticCanvas(props: {
       glow.addColorStop(0, tip)
       glow.addColorStop(0.35, accent)
       glow.addColorStop(1, 'transparent')
+      sprite = sweep.current ? sweepSprite(sweep.current, scale, trailInk, glow, tip) : undefined
 
       return (dt, still) => {
         const { shownElapsed, arriving, over, focusProgress } = values.current
@@ -562,20 +653,17 @@ export const DialKineticCanvas = memo(function DialKineticCanvas(props: {
 
         if (still) { motes.length = 0; emission = 0; return }
 
-        ctx.save()
-        ctx.translate(dial.cx, dial.cy)
-        ctx.rotate(radians(secAngle))
-        ctx.globalAlpha = over ? 0.48 : 0.78
-        ctx.strokeStyle = trailInk
-        ctx.lineWidth = 0.95
-        ctx.stroke(tail)
-        ctx.fillStyle = glow
-        ctx.fillRect(-4.5, -dial.orbit - 4.5, 9, 9)
-        ctx.fillStyle = tip
-        ctx.beginPath()
-        ctx.arc(0, -dial.orbit, 1.1, 0, Math.PI * 2)
-        ctx.fill()
-        ctx.restore()
+        if (sprite) {
+          try { sprite.update(nowMs, over) }
+          catch { sprite.stop(); sprite = undefined }
+        }
+        if (!sprite) {
+          ctx.save()
+          ctx.translate(dial.cx, dial.cy)
+          ctx.rotate(radians(secAngle))
+          drawSweep(ctx, trailInk, glow, tip, over)
+          ctx.restore()
+        }
 
         const degrees = secAngle > 180 ? secAngle - 360 : secAngle
         const step = dial.sweep / (ticks.length - 1)
@@ -620,8 +708,11 @@ export const DialKineticCanvas = memo(function DialKineticCanvas(props: {
           ctx.fill()
         }
       }
-    })
+    }, () => sprite?.stop())
   }, [])
 
-  return <canvas ref={ref} className="dial-kinetic-canvas" aria-hidden="true" />
+  return <>
+    <canvas ref={ref} className="dial-kinetic-canvas" aria-hidden="true" />
+    <canvas ref={sweep} className="dial-sweep" hidden aria-hidden="true" />
+  </>
 })

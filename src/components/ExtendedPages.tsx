@@ -1,3 +1,4 @@
+import { quoteLabel } from '../shared/quoteQuality'
 import { memo, useCallback, useEffect, useId, useMemo, useRef, useState, type CSSProperties } from 'react'
 import { motion, AnimatePresence } from 'framer-motion'
 import {
@@ -18,7 +19,8 @@ import {
   type TelemetryState
 } from '../shared/studio'
 import { appName, processTip, resourceHotspots, type Resource } from '../shared/telemetry'
-import { RefreshCountdown, type Dispatch } from './StudioPages'
+import { RefreshCountdown, usePageVisible } from './useClock'
+import type { Dispatch } from './StudioPages'
 import { PaperView } from './PaperView'
 import { PortfolioView } from './PortfolioView'
 import { MinuteCandles } from './MinuteCandles'
@@ -192,7 +194,7 @@ function MarketSpotlight({
       <div className="mkt-spot-readout">
         <b>{fmtPrice(quote.price, quote.decimals)}</b>
         <span className={'mkt-pill ' + tone}>{fmtSigned(quote.changePct, 2, '%')}</span>
-        {quote.at && <time>{new Date(quote.at).toLocaleTimeString('en-GB')}</time>}
+        {quote.price != null && <time title={quote.error || '行情源时间'}>{quoteLabel(quote)} {quote.tickAt && new Date(quote.tickAt).toLocaleTimeString('en-GB')}</time>}
         <button className="icon-btn" aria-label="收起详情" onClick={onClose}><X size={14} /></button>
       </div>
     </div>
@@ -281,7 +283,7 @@ function formatLiveSummary(quotes: MarketQuote[]): string {
     if (ids.has('chinext')) parts.push('创业板')
   }
   if (ids.has('hsi')) parts.push('恒生')
-  const latest = Math.max(...live.map(q => q.at ?? 0))
+  const latest = Math.max(...live.map(q => q.tickAt ?? 0))
   return '按秒同步 · ' + parts.join(' / ') + (latest ? ' · ' + new Date(latest).toLocaleTimeString('en-GB') : '')
 }
 
@@ -360,12 +362,12 @@ const MarketCard = memo(function MarketCard({
       <div className="mkt-range" title={`日内区间 ${fmtPrice(q.low, q.decimals)} – ${fmtPrice(q.high, q.decimals)}`}>
         <i style={{ left: rangePct + '%' }} />
       </div>
-      <span className="mkt-hl">{q.error ? (q.price !== undefined ? '缓存 · 重试中' : '重试中') : (q.currency || 'USD')}</span>
+      <span className="mkt-hl">{quoteLabel(q) || q.currency || 'USD'}</span>
     </footer>
   </button>
 })
 
-export const MarketPage = memo(function MarketPage({ studio: s, send, notify }: { studio: Studio; send: Dispatch; notify?: (msg: string) => void }) {
+export const MarketPage = memo(function MarketPage({ studio: s, send, notify }: { studio: Pick<Studio, 'market' | 'config' | 'portfolio' | 'fed' | 'macro' | 'navigation'>; send: Dispatch; notify?: (msg: string) => void }) {
   const [view, setView] = useState<MarketViewId>('global')
   const [viewDir, setViewDir] = useState(1)
   const [selectedId, setSelectedId] = useState<string | null>(null)
@@ -393,6 +395,12 @@ export const MarketPage = memo(function MarketPage({ studio: s, send, notify }: 
       setSelectedId(null)
     }
   }, [s.navigation])
+
+  useEffect(() => {
+    // An exiting page can still render during its transition. The main
+    // process accepts an interest change only for its own navigation.
+    void send({ type: 'marketView', view, navigation: s.navigation })
+  }, [view, s.navigation, send])
 
   const triggerGlobalIntro = () => {
     if (!openingEnabled || prefersReducedMotion()) {
@@ -537,7 +545,7 @@ export const MarketPage = memo(function MarketPage({ studio: s, send, notify }: 
 
     <div className="page-foot">
       <span>点击卡片查看 1 分钟 K 线，可切换日 K · 数据源 {m.sourceLabel || '双通道实时行情'}</span>
-      <span>{liveSummary ? <span className="mkt-live-foot"><i className="mkt-live-dot" aria-hidden="true" />{liveSummary}</span> : m.quotes.some(q => q.live && q.error) ? '按秒报价重连中' : m.busy ? '正在刷新行情…' : <RefreshCountdown next={m.next} />}</span>
+      <span>{liveSummary ? <span className="mkt-live-foot"><i className="mkt-live-dot" aria-hidden="true" />{liveSummary}</span> : m.quotes.some(q => q.live && q.error) ? '按秒报价重连中' : m.busy ? '正在刷新行情…' : <RefreshCountdown next={m.next} seconds={60} />}</span>
     </div>
         </div>}
       </motion.div>
@@ -870,8 +878,9 @@ function fileKind(item: SearchItem) {
   return { Icon: FileText, cls: 'kind-doc' }
 }
 
-export const SearchPage = memo(function SearchPage({ studio: s, send, copy, focusTick }: { studio: Studio; send: Dispatch; copy: (v: string) => void; focusTick: number }) {
+export const SearchPage = memo(function SearchPage({ studio: s, send, copy, focusTick }: { studio: Pick<Studio, 'search'>; send: Dispatch; copy: (v: string) => void; focusTick: number }) {
   const st = s.search
+  const visible = usePageVisible()
   const [text, setText] = useState(st.query)
   const [activeIdx, setActiveIdx] = useState(0)
   const [showPreview, setShowPreview] = useState(true)
@@ -889,11 +898,22 @@ export const SearchPage = memo(function SearchPage({ studio: s, send, copy, focu
     setActiveIdx(0)
   }, [st.resultRevision])
 
+  // Dispose pending keystrokes on page exit. If only the window was
+  // hidden, resume the most recent unsubmitted query once on return.
+  const pendingInput = useRef<string | undefined>(undefined)
+  useEffect(() => {
+    if (visible && pendingInput.current !== undefined) {
+      void send({ type: 'searchQuery', query: pendingInput.current })
+      pendingInput.current = undefined
+    }
+    return () => window.clearTimeout(debounceRef.current)
+  }, [visible, send])
   const activeItem = st.items[activeIdx]
 
   useEffect(() => {
-    if (!showPreview || !activeItem) {
+    if (!visible || !showPreview || !activeItem) {
       setPreview(null)
+      setPreviewLoading(false)
       return
     }
     let alive = true
@@ -905,20 +925,24 @@ export const SearchPage = memo(function SearchPage({ studio: s, send, copy, focu
         .finally(() => { if (alive) setPreviewLoading(false) })
     }, 85)
     return () => { alive = false; clearTimeout(timer) }
-  }, [activeItem?.path, showPreview])
+  }, [activeItem?.path, activeItem?.modified, visible, showPreview])
 
   const trigger = (
     nextQuery: string,
     opts?: { filter?: SearchFilter; sort?: SearchSort; matchCase?: boolean; regex?: boolean; matchPath?: boolean }
   ) => {
     clearTimeout(debounceRef.current)
+    pendingInput.current = undefined
     void send({ type: 'searchQuery', query: nextQuery, ...opts })
   }
 
   const onInput = (value: string) => {
     setText(value)
     clearTimeout(debounceRef.current)
+    pendingInput.current = value
     debounceRef.current = setTimeout(() => {
+      if (document.hidden) return
+      pendingInput.current = undefined
       void send({ type: 'searchQuery', query: value })
     }, 65)
   }
@@ -1035,7 +1059,7 @@ export const SearchPage = memo(function SearchPage({ studio: s, send, copy, focu
               <pre className="ql-code">{preview.text}{preview.truncated ? '\n\n…（仅展示前 14 KB）' : ''}</pre>
             ) : preview?.kind === 'folder' ? (
               <div className="ql-folder">
-                <p className="muted">共 {preview.size} 项内容：</p>
+                <p className="muted">{preview.truncated ? '超过' : '共'} {preview.size} 项，显示前 {preview.children?.length ?? 0} 项</p>
                 <ul>
                   {(preview.children ?? []).map(c => (
                     <li key={c.name}>{c.isFolder ? <Folder size={12} /> : <FileText size={12} />}<span>{c.name}</span></li>

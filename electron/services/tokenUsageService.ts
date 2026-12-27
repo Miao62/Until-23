@@ -1,10 +1,11 @@
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs'
+import { applyUsagePatch, type UsagePatch } from '../../src/shared/incremental'
+import { type Dirent, lstatSync, realpathSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { needsMeter, readRollout, UsageWatch } from './usageMeter'
 import { addParts, weekMs, type Sample } from '../../src/shared/tokenInsights'
 import { Worker } from 'node:worker_threads'
 import { homedir } from 'node:os'
-import { basename, extname, join } from 'node:path'
+import { basename, extname, isAbsolute, join, relative, resolve } from 'node:path'
 import {
   aggregateLedger,
   emptyDailyBreakdown,
@@ -75,6 +76,7 @@ interface FileStamp {
 
 interface LedgerDiskFormat {
   version: 1
+  zone?: string
   updatedAt: number
   entries: Record<string, SessionLedgerEntry>
   stamps: Record<string, FileStamp>
@@ -86,23 +88,17 @@ function normalizeFsPath(p: string): string {
 
 const UUID_SUFFIX_RE = /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/i
 
-function collectJsonlFiles(dir: string, out: string[] = []): string[] {
-  if (!existsSync(dir)) return out
-  let items: string[]
+function collectJsonlFiles(dir: string, out: string[] = [], depth = 0): string[] {
+  if (depth > 12) return out
+  let items: Dirent[]
   try {
-    items = readdirSync(dir)
-  } catch {
-    return out
-  }
-  for (const name of items) {
-    const full = join(dir, name)
-    try {
-      const st = statSync(full)
-      if (st.isDirectory()) collectJsonlFiles(full, out)
-      else if (st.isFile() && name.endsWith('.jsonl')) out.push(full)
-    } catch {
-      // ignore transient files
-    }
+    items = readdirSync(dir, { withFileTypes: true })
+  } catch { return out }
+  for (const item of items) {
+    if (item.isSymbolicLink()) continue
+    const full = join(dir, item.name)
+    if (item.isDirectory()) collectJsonlFiles(full, out, depth + 1)
+    else if (item.isFile() && item.name.endsWith('.jsonl')) out.push(full)
   }
   return out
 }
@@ -115,10 +111,29 @@ export class TokenUsageService {
   private homeDir: string
   private stopped = false
   private refreshPromise: Promise<void> | null = null
+  private refreshingQuiet = false
   private worker?: Worker
   private watcher: UsageWatch
   private idle?: NodeJS.Timeout
+  private zone = Intl.DateTimeFormat().resolvedOptions().timeZone
+  private dirty = false
   private lastWrite=0
+  private pulseTimer?: NodeJS.Timeout
+
+  watch(active: boolean) {
+    if (this.stopped || active === !!this.pulseTimer) return
+    clearInterval(this.pulseTimer)
+    this.pulseTimer = undefined
+    if (active) {
+      void this.pulse()
+      this.pulseTimer = setInterval(() => void this.pulse(), 2500)
+    } else {
+      this.watcher.stop()
+      // A final checkpoint is performed by the same worker, without
+      // blocking navigation or rereading all log files.
+      this.worker?.postMessage({flush:true})
+    }
+  }
 
   constructor(
     private dataDir: string,
@@ -128,7 +143,7 @@ export class TokenUsageService {
   ) {
     this.homeDir = homeDir
     this.watcher = new UsageWatch(homeDir)
-    this.ledgerPath = join(dataDir, 'token-ledger.json')
+    this.ledgerPath = join(dataDir, 'token-ledger-v6.json')
     if (!background) this.loadLedger()
   }
 
@@ -151,31 +166,40 @@ export class TokenUsageService {
   }
 
   private loadLedger() {
-    if (!existsSync(this.ledgerPath)) return
-    try {
-      const raw = JSON.parse(readFileSync(this.ledgerPath, 'utf-8')) as Partial<LedgerDiskFormat>
-      if (raw?.version === 1 && raw.entries && typeof raw.entries === 'object') {
+    for (const source of [this.ledgerPath, join(this.dataDir, 'token-ledger.json')]) {
+      if (!existsSync(source)) continue
+      try {
+        const raw = JSON.parse(readFileSync(source, 'utf-8')) as Partial<LedgerDiskFormat>
+        if (raw?.version !== 1 || !raw.entries || Array.isArray(raw.entries) || typeof raw.entries !== 'object') continue
         this.entries = raw.entries
         this.stamps = raw.stamps && typeof raw.stamps === 'object' ? raw.stamps : {}
+        this.zone = raw.zone || this.zone
+        this.dirty = source !== this.ledgerPath
         this.state = aggregateLedger(this.distinctEntries(), raw.updatedAt || Date.now())
+        return
+      } catch {
+        this.entries = {}
+        this.stamps = {}
       }
-    } catch {
-      // ignore corrupted cache, will rebuild cleanly
     }
   }
 
-  private saveLedger(updatedAt: number) {
+  checkpoint(updatedAt = Date.now()) {
+    if (!this.dirty) return
     try {
       mkdirSync(join(this.ledgerPath, '..'), { recursive: true })
       const payload: LedgerDiskFormat = {
         version: 1,
+        zone: this.zone,
         updatedAt,
         entries: this.entries,
         stamps: this.stamps
       }
       const tmp = this.ledgerPath + '.tmp'
-      writeFileSync(tmp, JSON.stringify(payload), 'utf-8')
+      writeFileSync(tmp, JSON.stringify(payload), { encoding: 'utf8', mode: 0o600, flush: true })
       renameSync(tmp, this.ledgerPath)
+      this.dirty = false
+      this.lastWrite = updatedAt
     } catch {
       // non-fatal
     }
@@ -205,19 +229,26 @@ export class TokenUsageService {
   async pulse() {
     if(this.stopped)return
     this.releaseWhenIdle()
-    if (!this.stopped && !this.refreshPromise && this.watcher.due(Date.now())) await this.refresh(true)
+    if (!this.stopped && !this.refreshPromise && this.watcher.due(Date.now())) await this.refresh(true, this.watcher.take())
   }
 
-  async refresh(quiet = false): Promise<void> {
+  async refresh(quiet = false, paths?: string[]): Promise<void> {
     if (this.stopped) return
-    if (this.refreshPromise) return this.refreshPromise
-    this.refreshPromise = (this.background ? this.runWorker(quiet) : this.runRefresh(quiet)).finally(() => {
+    if (this.refreshPromise) {
+      // A foreground refresh (including Project Trail's explicit sync)
+      // needs a full reconciliation and a flushed checkpoint. A single
+      // changed-file pulse in flight cannot satisfy that request.
+      if (!quiet && this.refreshingQuiet) return this.refreshPromise.then(() => this.refresh(false))
+      return this.refreshPromise
+    }
+    this.refreshingQuiet = quiet
+    this.refreshPromise = (this.background ? this.runWorker(quiet, paths) : this.runRefresh(quiet, paths)).finally(() => {
       this.refreshPromise = null
     })
     return this.refreshPromise
   }
 
-  private async runWorker(quiet:boolean) {
+  private async runWorker(quiet:boolean, paths?: string[]) {
     if (!quiet || !this.state.updatedAt) {
       this.state = { ...this.state, busy: true, error: '' }
       this.changed()
@@ -240,11 +271,11 @@ export class TokenUsageService {
           reject(err)
         }
         const onExit=()=>onError(Error('用量统计中断，请重试'))
-        const onMessage=(msg:{cached:boolean;state:TokenUsageState})=>{
+        const onMessage=(msg:{cached:boolean;state:TokenUsageState; patch?: UsagePatch})=>{
           if(!msg.cached){
             cleanup()
             if(!quiet && !reuse)this.worker=undefined
-            resolve(msg.state)
+            resolve(msg.patch ? applyUsagePatch(this.state, msg.patch) : msg.state)
           }else if(!this.stopped && msg.state.updatedAt>this.state.updatedAt){
             this.state={...msg.state,busy:true}
             this.changed()
@@ -259,9 +290,12 @@ export class TokenUsageService {
         worker.once('error',onError)
         worker.once('exit',onExit)
         worker.on('message',onMessage)
-        if(reuse)worker.postMessage(quiet)
+        if(reuse)worker.postMessage({ quiet, paths })
       })
-      if (!this.stopped) this.state = output
+      if (!this.stopped) {
+        this.state = output
+        if (quiet && !this.pulseTimer) this.worker?.postMessage({flush:true})
+      }
     } catch (error) {
       if (!this.stopped) this.state = { ...this.state, busy: false, error: String(error) }
     } finally {
@@ -269,7 +303,7 @@ export class TokenUsageService {
     }
   }
 
-  private async runRefresh(quiet:boolean): Promise<void> {
+  private async runRefresh(quiet:boolean, paths?: string[]): Promise<void> {
     this.state = { ...this.state, busy: true, error: '' }
     this.changed()
 
@@ -283,23 +317,34 @@ export class TokenUsageService {
       await new Promise<void>(resolve => setImmediate(resolve))
       if (this.stopped) return
 
-      this.scanAntigravity()
-      await new Promise<void>(resolve => setImmediate(resolve))
-      if (this.stopped) return
-
-      this.scanCodex()
+      const zone = Intl.DateTimeFormat().resolvedOptions().timeZone
+      if (zone !== this.zone) {
+        this.zone = zone
+        this.stamps = {}
+        this.dirty = true
+        paths = undefined
+        // Daily and hourly counters are local civil time. A cursor valid
+        // in the old zone cannot seed a parse in the new zone.
+        for (const entry of Object.values(this.entries)) entry.cursor = undefined
+      }
+      if (!quiet || !paths || !this.scanChanged(paths)) {
+        this.scanAntigravity()
+        await new Promise<void>(resolve => setImmediate(resolve))
+        if (this.stopped) return
+        this.scanCodex()
+      }
 
       const now = Date.now()
       const cutoff=now-weekMs-86400000
       for(const entry of Object.values(this.entries)){
-        if(entry.meter?.length)entry.meter=entry.meter.filter(row=>row[0]>=cutoff)
+        if (entry.meter?.some(row => row[0] < cutoff)) {
+          this.dirty = true
+          entry.meter = entry.meter.filter(row => row[0] >= cutoff)
+        }
       }
       // The source logs remain authoritative. Checkpoint at most once per
       // minute during live viewing instead of rewriting an entire ledger per tick.
-      if(!quiet || now-this.lastWrite>=60000){
-        this.saveLedger(now)
-        this.lastWrite=now
-      }
+      if (!quiet || now < this.lastWrite || now-this.lastWrite >= 60000) this.checkpoint(now)
       this.state = aggregateLedger(this.distinctEntries(), now)
     } catch (e) {
       this.state = {
@@ -470,7 +515,9 @@ export class TokenUsageService {
               if (t > topModelTok) { topModelTok = t; primaryModel = m }
             }
 
+            this.dirty = true
             this.entries[entryKey] = {
+              zone: this.zone,
               key: entryKey,
               id: cid,
               source: 'agy', meter,
@@ -490,7 +537,7 @@ export class TokenUsageService {
               daily
             }
           }
-          if (newStamp) this.stamps[stampKey] = newStamp
+          if (newStamp) { this.dirty = true; this.stamps[stampKey] = newStamp }
         } catch {
           // keep previous entry if momentarily locked
         } finally {
@@ -500,36 +547,106 @@ export class TokenUsageService {
     }
   }
 
+  // A watcher hint is not a read capability. Reopen only a path already
+  // observed in a regular scan and still inside a local usage root.
+  private known = new Map<string, { file: string; key: string }>()
+  private roots = new Map<string, string>()
+
+  private validLog(file: string) {
+    if (!isAbsolute(file) || extname(file).toLowerCase() !== '.jsonl') return false
+    const base = join(this.homeDir, '.codex')
+    for (const name of ['sessions', 'archived_sessions']) {
+      const root = join(base, name)
+      const part = relative(root, file)
+      if (!part || part.startsWith('..') || isAbsolute(part)) continue
+      try {
+        let actual = this.roots.get(root)
+        if (!actual) {
+          actual = realpathSync.native(root)
+          this.roots.set(root, actual)
+        }
+        // No junctions or links at/below the session subdirectory.
+        const path = realpathSync.native(file)
+        return normalizeFsPath(path) === normalizeFsPath(resolve(actual, part)) &&
+          !path.startsWith('\\\\') && lstatSync(file).isFile()
+      } catch { return false }
+    }
+    return false
+  }
+
+  private scanChanged(paths: string[]) {
+    if (!paths.length || paths.length > 64) return false
+    for (const path of paths) {
+      const hit = this.known.get(normalizeFsPath(path))
+      if (!hit || !this.validLog(hit.file)) return false
+      const entry = this.entries[hit.key]
+      if (!entry?.hasBreakdown || entry.unsplitTokens || !entry.cursor) return false
+      const stampKey = 'codex-jsonl:' + hit.file
+      const stamp = this.stampMatches(stampKey, hit.file)
+      if (!stamp) continue
+      if (stamp.size <= entry.cursor.size) return false
+      try {
+        const next = readRollout(hit.file, entry.model, stamp.mtimeMs, entry)
+        if (next.totalTokens < entry.totalTokens) return false
+        this.dirty = true
+        this.entries[hit.key] = {
+          zone: this.zone,
+          ...entry, ...next, updatedAt: stamp.mtimeMs,
+          turns: Math.max(entry.turns, next.turns), model: normalizeModelId(next.model)
+        }
+        this.stamps[stampKey] = stamp
+      } catch { return false }
+    }
+    return true
+  }
+
   private scanCodex() {
     const codexRoot = join(this.homeDir, '.codex')
     if (!existsSync(codexRoot)) return
 
-    // 1. Read thread_history_1.sqlite for exact turn durations & turn timestamps
-    const turnsByThread = new Map<string, Array<{ tsMs: number; durMs: number }>>()
+    this.known.clear()
+    this.roots.clear()
+    // Only the SQLite-only fallback needs each turn. Return one row per
+    // thread on the common path, preserving the original duration bounds.
+    const turnStats = new Map<string, { count: number; longest: number }>()
     const histDb = openReadOnly(join(codexRoot, 'thread_history_1.sqlite'))
     if (histDb) {
       try {
-        const rows = histDb.prepare(
-          'SELECT thread_id, started_at, completed_at, duration_ms FROM thread_turns'
-        ).all()
-        for (const r of rows) {
-          const tid = String(r.thread_id || '')
-          if (!tid) continue
-          const started = toMs(r.started_at, 0)
-          const completed = toMs(r.completed_at, 0)
-          const tsMs = started || completed
-          const durMs = Math.max(0, Number(r.duration_ms) || (completed > started ? completed - started : 0))
-          const list = turnsByThread.get(tid) ?? []
-          list.push({ tsMs, durMs })
-          turnsByThread.set(tid, list)
+        const ms = (key: string) => '(CASE WHEN ' + key + ' > 1e14 THEN ' + key +
+          ' / 1000 WHEN ' + key + ' < 1e12 THEN ' + key + ' * 1000 ELSE ' + key + ' END)'
+        const duration = 'COALESCE(NULLIF(duration_ms, 0), ' + ms('completed_at') + ' - ' + ms('started_at') + ', 0)'
+        const rows = histDb.prepare('SELECT thread_id, COUNT(*) AS count, MAX(CASE WHEN ' + duration +
+          ' > 0 AND ' + duration + ' < 86400000 THEN ' + duration +
+          ' ELSE 0 END) AS longest FROM thread_turns GROUP BY thread_id').all()
+        for (const row of rows) {
+          turnStats.set(String(row.thread_id), { count: Number(row.count) || 0, longest: Number(row.longest) || 0 })
         }
-      } catch {
-        // optional
-      } finally {
-        histDb.close()
+      } catch { /* history is optional */ }
+    }
+    let fallbackTurns: Map<string, number[]> | undefined
+    const timesFor = (thread: string) => {
+      if (!fallbackTurns) {
+        fallbackTurns = new Map()
+        try {
+          const all = histDb?.prepare('SELECT thread_id, started_at, completed_at FROM thread_turns').all() ?? []
+          for (const row of all) {
+            const id = String(row.thread_id)
+            const at = toMs(row.started_at, 0) || toMs(row.completed_at, 0)
+            if (!at) continue
+            const times = fallbackTurns.get(id) ?? []
+            times.push(at)
+            fallbackTurns.set(id, times)
+          }
+        } catch { /* use thread timestamp */ }
       }
+      return fallbackTurns.get(thread) ?? []
     }
 
+    // Enumerate each directory once. Dirent supplies the file type on
+    // Windows. Never trust a location from SQLite that is absent from this
+    // allow-list (e.g. a symlink, removed volume or external file).
+    const jsonlFiles = collectJsonlFiles(join(codexRoot, 'sessions'))
+    const knownLogs = new Map(jsonlFiles.map(file => [normalizeFsPath(file), file]))
     const seenRollouts = new Set<string>()
     const seenThreadIds = new Set<string>()
 
@@ -553,33 +670,34 @@ export class TokenUsageService {
           const sourceStr = typeof r.source === 'string' ? r.source : ''
           const isAutomated = modelId === 'codex-auto-review' || sourceStr.includes('subagent')
 
-          const turnList = turnsByThread.get(tid) || []
-          let longestTurnMs = 0
-          for (const t of turnList) {
-            if (t.durMs > longestTurnMs && t.durMs < 86_400_000) longestTurnMs = t.durMs
-          }
+          const turnCount = turnStats.get(tid)?.count ?? 0
+          const longestTurnMs = turnStats.get(tid)?.longest ?? 0
 
           const rawRolloutPath = typeof r.rollout_path === 'string' ? r.rollout_path : ''
           const rolloutPath = rawRolloutPath.replace(/^\\\\\?\\/, '')
-          const hasRollout = Boolean(rolloutPath && existsSync(rolloutPath))
+          const hasRollout = Boolean(rolloutPath && (knownLogs.has(normalizeFsPath(rolloutPath)) ||
+            (/[/\\]archived_sessions[/\\]/i.test(rolloutPath) && this.validLog(rolloutPath))))
           if (hasRollout) seenRollouts.add(normalizeFsPath(rolloutPath))
 
           if (hasRollout) {
+            this.known.set(normalizeFsPath(rolloutPath), { file: rolloutPath, key: entryKey })
             const stampKey = `codex-jsonl:${rolloutPath}`
             const newStamp = this.stampMatches(stampKey, rolloutPath)
             const prev = this.entries[entryKey]
             if (!newStamp && !prev && !tokensUsed) continue
-            if (!newStamp && prev && !needsMeter(prev) && prev.totalTokens >= tokensUsed) {
+            if (!newStamp && prev && !needsMeter(prev) && prev.totalTokens >= tokensUsed &&
+                (prev.workspaceProof !== undefined || updatedAt < Date.now() - 8 * 86400000)) {
               // Still refresh longestTurnMs if updated in thread_turns
-              if (longestTurnMs > prev.longestTurnMs) prev.longestTurnMs = longestTurnMs
+              if (longestTurnMs > prev.longestTurnMs) { this.dirty = true; prev.longestTurnMs = longestTurnMs }
               continue
             }
 
             try {
               const parsed = readRollout(rolloutPath,modelId,updatedAt,prev)
+              if (prev?.hasBreakdown && prev.totalTokens > parsed.totalTokens && prev.totalTokens >= tokensUsed) continue
               const effectiveTotal = Math.max(tokensUsed, parsed.totalTokens)
               if (effectiveTotal <= 0) {
-                if (newStamp) this.stamps[stampKey] = newStamp
+                if (newStamp) { this.dirty = true; this.stamps[stampKey] = newStamp }
                 continue
               }
 
@@ -596,7 +714,9 @@ export class TokenUsageService {
                 b.hourly[hr] += unsplitTokens
               }
 
+              this.dirty = true
               this.entries[entryKey] = {
+                zone: this.zone,
                 key: entryKey,
                 id: tid,
                 source: 'codex',
@@ -604,18 +724,18 @@ export class TokenUsageService {
                 isAutomated,
                 createdAt,
                 updatedAt,
-                totalTokens: effectiveTotal, meter:parsed.meter, cursor:parsed.cursor,
+                totalTokens: effectiveTotal, meter:parsed.meter, cursor:parsed.cursor, workspaceProof:parsed.workspaceProof, rolloutId:parsed.rolloutId,
                 cachedInput: parsed.cachedInput,
                 freshInput: parsed.freshInput,
                 reasoningOutput: parsed.reasoningOutput,
                 visibleOutput: parsed.visibleOutput,
                 unsplitTokens,
                 hasBreakdown: parsed.totalTokens > 0,
-                turns: Math.max(parsed.turns, turnList.length, 1),
+                turns: Math.max(parsed.turns, turnCount, 1),
                 longestTurnMs,
                 daily
               }
-              if (newStamp) this.stamps[stampKey] = newStamp
+              if (newStamp) { this.dirty = true; this.stamps[stampKey] = newStamp }
               continue
             } catch {
               // fall through to sqlite-only summary
@@ -626,25 +746,27 @@ export class TokenUsageService {
 
           // Preserve richer ledger breakdown if rollout was later cleaned up by Codex
           const existing = this.entries[entryKey]
-          if (existing && existing.hasBreakdown && existing.totalTokens >= tokensUsed) {
-            if (longestTurnMs > existing.longestTurnMs) existing.longestTurnMs = longestTurnMs
+          if (existing && existing.totalTokens >= tokensUsed && (existing.hasBreakdown ||
+              (existing.updatedAt === updatedAt && existing.zone === this.zone && existing.turns === Math.max(turnCount,1) &&
+               existing.isAutomated === isAutomated && existing.model === modelId))) {
+            if (longestTurnMs > existing.longestTurnMs) { this.dirty = true; existing.longestTurnMs = longestTurnMs }
             continue
           }
 
           // Distribute tokens across actual turn timestamps if available, else updatedAt
           const daily: Record<string, DailyBreakdown> = {}
-          const validTurns = turnList.filter(t => t.tsMs > 0)
+          const validTurns = timesFor(tid)
           if (validTurns.length > 0) {
             const perTurn = tokensUsed / validTurns.length
             let assigned = 0
             for (let i = 0; i < validTurns.length; i++) {
-              const t = validTurns[i]
+              const tsMs = validTurns[i]
               const slice = i === validTurns.length - 1
                 ? Math.max(0, tokensUsed - assigned)
-                : Math.round(perTurn)
+                : Math.min(tokensUsed - assigned, Math.round(perTurn))
               assigned += slice
-              const dk = localDateKey(t.tsMs)
-              const hr = localHour(t.tsMs)
+              const dk = localDateKey(tsMs)
+              const hr = localHour(tsMs)
               const b = daily[dk] ?? (daily[dk] = emptyDailyBreakdown())
               b.total += slice
               b.unsplit += slice
@@ -658,12 +780,14 @@ export class TokenUsageService {
             const b = daily[dk] ?? (daily[dk] = emptyDailyBreakdown())
             b.total += tokensUsed
             b.unsplit += tokensUsed
-            b.turns += Math.max(turnList.length, 1)
+            b.turns += Math.max(turnCount, 1)
             b.models[modelId] = (b.models[modelId] || 0) + tokensUsed
             b.hourly[hr] += tokensUsed
           }
 
+          this.dirty = true
           this.entries[entryKey] = {
+            zone: this.zone,
             key: entryKey,
             id: tid,
             source: 'codex',
@@ -678,7 +802,7 @@ export class TokenUsageService {
             visibleOutput: 0,
             unsplitTokens: tokensUsed,
             hasBreakdown: false,
-            turns: Math.max(turnList.length, 1),
+            turns: Math.max(turnCount, 1),
             longestTurnMs,
             daily
           }
@@ -690,8 +814,9 @@ export class TokenUsageService {
       }
     }
 
+    histDb?.close()
+
     // 3. Also pick up any recent sessions/**/*.jsonl not yet indexed in state_5.sqlite
-    const jsonlFiles = collectJsonlFiles(join(codexRoot, 'sessions'))
     for (const fullPath of jsonlFiles) {
       if (seenRollouts.has(normalizeFsPath(fullPath))) continue
       const uuidMatch = UUID_SUFFIX_RE.exec(fullPath)
@@ -700,13 +825,16 @@ export class TokenUsageService {
       const newStamp = this.stampMatches(stampKey, fullPath)
       const fileId = basename(fullPath, '.jsonl')
       const entryKey = `codex:file-${fileId}`
+      this.known.set(normalizeFsPath(fullPath), { file: fullPath, key: entryKey })
       if (!newStamp && !needsMeter(this.entries[entryKey])) continue
 
       try {
         const fallbackTs = newStamp?.mtimeMs || Date.now()
         const parsed = readRollout(fullPath,'codex',fallbackTs,this.entries[entryKey])
-        if (parsed.totalTokens > 0) {
+        if (parsed.totalTokens > 0 && parsed.totalTokens >= (this.entries[entryKey]?.totalTokens ?? 0)) {
+          this.dirty = true
           this.entries[entryKey] = {
+            zone: this.zone,
             key: entryKey,
             id: `file-${fileId}`,
             source: 'codex',
@@ -723,10 +851,10 @@ export class TokenUsageService {
             hasBreakdown: true,
             turns: Math.max(parsed.turns, 1),
             longestTurnMs: 0,
-            daily: parsed.daily, meter:parsed.meter, cursor:parsed.cursor
+            daily: parsed.daily, meter:parsed.meter, cursor:parsed.cursor, workspaceProof:parsed.workspaceProof, rolloutId:parsed.rolloutId
           }
         }
-        if (newStamp) this.stamps[stampKey] = newStamp
+        if (newStamp) { this.dirty = true; this.stamps[stampKey] = newStamp }
       } catch {
         // skip unreadable file
       }
@@ -735,6 +863,7 @@ export class TokenUsageService {
 
   stop() {
     this.stopped = true
+    clearInterval(this.pulseTimer)
     clearTimeout(this.idle)
     this.watcher.stop()
     void this.worker?.terminate()

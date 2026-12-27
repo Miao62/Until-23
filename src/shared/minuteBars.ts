@@ -47,7 +47,10 @@ export function missingMinutes(id: MarketAssetId, left: number, right: number) {
 function chinaTime(day: string, time: string) {
   if (!/^\d{4}[-/]\d\d[-/]\d\d$/.test(day) || !/^\d\d:\d\d:\d\d$/.test(time)) return
   const t = Date.parse(day.replaceAll('/', '-') + 'T' + time + '+08:00')
-  return Number.isFinite(t) ? t : undefined
+  // Date.parse normalizes some impossible dates, e.g. February 30.
+  if (!Number.isFinite(t)) return
+  const iso = new Date(t + 8 * 3600000).toISOString().slice(0, 19)
+  return iso === day.replaceAll('/', '-') + 'T' + time ? t : undefined
 }
 
 // Receipt time is not a trade timestamp. In particular, the same closing

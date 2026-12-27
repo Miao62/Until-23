@@ -1,9 +1,9 @@
-import { useState } from 'react'
+import { memo, useState } from 'react'
 import { AnimatePresence, motion } from 'framer-motion'
 import { Check, ChevronDown, ListChecks, Plus, X } from 'lucide-react'
 import type { Action, Goal } from '../shared/model'
 export type Act = (action: Action) => Promise<boolean>
-export function Goals({ goals, dayKey, act, deadline }: { goals: Goal[]; dayKey: string; act: Act; deadline: string }) {
+export const Goals = memo(function Goals({ goals, dayKey, act, deadline }: { goals: Goal[]; dayKey: string; act: Act; deadline: string }) {
   const [open, setOpen] = useState(false), [draft, setDraft] = useState(''), [busy, setBusy] = useState(false)
   return <section className="goals">
     <button className="goals-toggle" onClick={() => setOpen(!open)} aria-expanded={open}>
@@ -27,4 +27,4 @@ export function Goals({ goals, dayKey, act, deadline }: { goals: Goal[]; dayKey:
       </div>
     </motion.div>}</AnimatePresence>
   </section>
-}
+})

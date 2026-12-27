@@ -17,9 +17,14 @@ export function applyAction(data: Data, action: Action, now: number, newId: () =
     validateSettings(settings)
     return { ...data, settings }
   }
-  const key = dayKey(now)
-  if (action.key !== key) throw Error('新的一天已开始，请重新操作。')
-  const day = { ...(data.days[key] ?? { wake: now, goals: [] }) }
+  // A timer can expire during sleep. Attribute it to its original local
+  // completion day rather than the day the renderer next receives CPU.
+  const session = action.type === 'session'
+  if (session && (!Number.isSafeInteger(action.start) || !Number.isSafeInteger(action.end) ||
+      action.end <= action.start || action.end > now + 2000 || action.start < 0)) throw Error('专注时间无效。')
+  const key = dayKey(session ? action.end : now)
+  if (!session && action.key !== key) throw Error('新的一天已开始，请重新操作。')
+  const day = { ...(data.days[key] ?? { wake: session ? action.end : now, goals: [] }) }
   switch (action.type) {
     case 'finish':
       day.finish ??= { at: now, deadline: atTime(key, data.settings.deadline) }
@@ -42,6 +47,7 @@ export function applyAction(data: Data, action: Action, now: number, newId: () =
       if (!Number.isFinite(minutes) || minutes < 1 || minutes > 360) throw Error('专注时长无效。')
       const label = (action.label ?? '').trim().slice(0, 48)
       const prev = Array.isArray(day.sessions) ? day.sessions : []
+      if (prev.some(row => row.start === action.start && row.end === action.end)) return data
       day.sessions = [...prev, { id: newId(), start: action.start, end: action.end, minutes, label }]
       break
     }

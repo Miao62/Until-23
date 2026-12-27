@@ -80,20 +80,17 @@ export function openLiveAssetIds(assets: readonly MarketAssetDef[], now = Date.n
 export function appendLiveSparkPoint(
   prev: MarketQuote | undefined,
   price: number,
-  seed: number[],
+  _legacySeed: number[],
   now: number,
   bucketMs = 30_000
 ): { points: number[]; times: number[] } {
-  if (!prev?.points?.length) {
-    const points = seed.filter(v => Number.isFinite(v) && v > 0)
-    const finalPoints = points.length ? points : [price]
-    const times = finalPoints.map((_, idx) => now - (finalPoints.length - 1 - idx) * 60_000)
-    return { points: finalPoints, times }
-  }
+  // OHLC figures have no ordering within the day. Start with one
+  // observed sample. Never manufacture a path (or times) from them.
+  if (!prev?.points?.length || prev.times?.length !== prev.points.length ||
+      !Number.isFinite(prev.times.at(-1)) || prev.times.at(-1)! > now)
+    return { points: [price], times: [now] }
   const points = [...prev.points]
-  const times = prev.times?.length === prev.points.length
-    ? [...prev.times]
-    : prev.points.map((_, idx) => now - (prev.points.length - 1 - idx) * 60_000)
+  const times = [...prev.times]
   const lastTime = times[times.length - 1] ?? 0
   if (now - lastTime >= bucketMs) {
     points.push(price)
@@ -129,7 +126,7 @@ export function parseBinanceBtcTicker(
   const pctRaw = Number(data?.priceChangePercent)
   const change = Number.isFinite(changeRaw) ? changeRaw : price - prevClose
   const changePct = Number.isFinite(pctRaw) ? pctRaw : (prevClose ? (change / prevClose) * 100 : 0)
-  const { points, times } = appendLiveSparkPoint(prev, price, [prevClose, open, low, high, price], now)
+  const { points, times } = appendLiveSparkPoint(prev, price, [], now)
   return {
     id: asset.id,
     symbol: 'BTCUSDT',
@@ -184,7 +181,7 @@ export function parseKrakenBtcTicker(
   const low = Number.isFinite(lowRaw) && lowRaw > 0 ? Math.min(lowRaw, price) : Math.min(price, open)
   const change = price - prevClose
   const changePct = prevClose ? (change / prevClose) * 100 : 0
-  const { points, times } = appendLiveSparkPoint(prev, price, [prevClose, open, low, high, price], now)
+  const { points, times } = appendLiveSparkPoint(prev, price, [], now)
   return {
     id: asset.id,
     symbol: asset.symbol,
@@ -203,8 +200,8 @@ export function parseKrakenBtcTicker(
     currency: asset.currency,
     marketState: 'REGULAR',
     source: 'kraken',
-    // This ticker has no trade time. Only stamp a newly observed price.
-    tickAt: prev?.source === 'kraken' && prev.price === price ? prev.tickAt : now,
+    // Kraken Ticker does not carry a trade timestamp.
+    tickAt: undefined,
     live: true,
     points,
     times,

@@ -1,3 +1,4 @@
+import { usePageVisible } from './useClock'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowDown, ArrowDownToLine, ArrowUp, ArrowUpFromLine, Check, ChevronDown, ChevronRight, Cloud, CloudUpload,
@@ -79,6 +80,7 @@ export function DrivePage() {
   const [sort, setSort] = useState<{ key: 'name'|'modified'|'size', asc: boolean }>({ key:'name', asc:true })
   const [selected, setSelected] = useState<string[]>([])
   const [error, setError] = useState('')
+  const visiblePage = usePageVisible()
   const seq = useRef(0)
   const search = useRef<HTMLInputElement>(null)
   const send = useCallback<Send>((action, value, files) => {
@@ -100,10 +102,10 @@ export function DrivePage() {
   }, [send])
   const active = state?.tasks.filter(t => t.status === 'active' || t.status === 'waiting').length ?? 0
   useEffect(() => {
-    if (!state?.busy && !active) return
+    if (!visiblePage || (!state?.busy && !active)) return
     const t = window.setTimeout(() => send('state'), state?.busy ? 380 : 800)
     return () => window.clearTimeout(t)
-  }, [state, active, send])
+  }, [state, active, send, visiblePage])
   const path = JSON.stringify(state?.folders)
   useEffect(() => { setQuery(''); setFolder(null); setSelected([]) }, [path])
   const visible = useMemo(() => {

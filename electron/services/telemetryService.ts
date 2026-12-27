@@ -23,6 +23,25 @@ export class TelemetryService {
   private overview = false
   private closed = false
   private buffer = ''
+  private retry?: NodeJS.Timeout
+  private watchdog?: NodeJS.Timeout
+  private failures = 0
+
+  private restart(error: string) {
+    this.killWorker()
+    if (this.closed || !this.overview) return
+    this.state.error = error
+    const wait = Math.min(30_000, 1000 * 2 ** Math.min(this.failures++, 5))
+    this.retry = setTimeout(() => {
+      if (this.overview && !this.closed && !this.child) this.spawnWorker(1000)
+    }, wait)
+    this.changed()
+  }
+
+  private armWatchdog() {
+    clearTimeout(this.watchdog)
+    this.watchdog = setTimeout(() => this.restart('采样超时，正在恢复'), 15000)
+  }
 
   constructor(private toolsDir: string, private changed: () => void) {}
 
@@ -57,6 +76,7 @@ export class TelemetryService {
   }
 
   private spawnWorker(intervalMs: number) {
+    clearTimeout(this.retry)
     const exe = this.helperPath()
     if (!existsSync(exe)) {
       this.state.error = '缺少系统遥测组件 sys-telemetry.exe'
@@ -68,11 +88,14 @@ export class TelemetryService {
     try {
       const child = spawn(exe, [String(intervalMs)], { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] })
       this.child = child
+      this.armWatchdog()
+      child.stderr.resume()
       child.stdin.on('error', () => { /* worker may exit during a tab change */ })
       child.stdout.setEncoding('utf8')
       child.stdout.on('data', (chunk: string) => {
         if (child !== this.child || !this.overview) return
         this.buffer += chunk
+        if (this.buffer.length > 2_000_000) return this.restart('采样数据异常')
         let idx: number
         while ((idx = this.buffer.indexOf('\n')) >= 0) {
           const line = this.buffer.slice(0, idx).trim()
@@ -84,22 +107,21 @@ export class TelemetryService {
           } catch { /* ignore partial line */ }
         }
       })
-      child.on('exit', () => {
-        if (this.child === child) this.child = null
+      child.once('exit', () => {
+        if (this.child === child) this.restart('采样已中断，正在恢复')
       })
-      child.on('error', err => {
-        if (child !== this.child) return
-        this.state.error = err.message
-        if (this.child === child) this.child = null
-        this.changed()
+      child.once('error', err => {
+        if (child === this.child) this.restart(err.message)
       })
     } catch (err) {
-      this.state.error = err instanceof Error ? err.message : String(err)
-      this.changed()
+      this.restart(err instanceof Error ? err.message : String(err))
     }
   }
 
   private ingest(sample: TelemetrySample) {
+    if (!sample?.cpu || !sample.memory || !sample.disk || !sample.network) return
+    this.armWatchdog()
+    this.failures = 0
     this.state.revision = (this.state.revision ?? 0) + 1
     this.state.current = sample
     this.state.error = ''
@@ -115,6 +137,9 @@ export class TelemetryService {
   }
 
   private killWorker() {
+    clearTimeout(this.retry)
+    clearTimeout(this.watchdog)
+    this.buffer = ''
     if (!this.child) return
     const p = this.child
     this.child = null

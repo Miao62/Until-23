@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
-import { collectInsights, equivalent, priceSummary, projectWeek, speed, weekMs, type WindowUsage } from '../src/shared/tokenInsights'
+import { collectInsights, equivalent, priceSummary, projectWeek, speed, weekMs, weeklyReference, type WindowUsage } from '../src/shared/tokenInsights'
 import { aggregateLedger, emptyDailyBreakdown, parseCodexRolloutJsonl, type SessionLedgerEntry } from '../src/shared/tokenUsage'
 import { needsMeter, readRollout } from '../electron/services/usageMeter'
 
@@ -154,4 +154,70 @@ test('增量读跨块长行、追加、截断、替换和半行，不存对话�
   assert.equal(readRollout(file,key,now,entry(b)).totalTokens,50)
   writeFileSync(file,ignore+line(960)+line(980)+ignore)
   assert.equal(readRollout(file,key,now,entry(a)).totalTokens,980)
+})
+
+test('并行上报的小幅回退只合并当前样本，不重复计数，离群费用不抬高中位数',()=>{
+  const plan='Pro 100'
+  const rows=snapshots(plan,[0,1,2,1,2,3,4,5,6],100,11)
+  const costs=[1,10,3,4,4,90,11,9,500]
+  const data=rows.map((p,i)=>({...p,usd:costs[i],model:key,reset:reset+(i%2)*1000}))
+  const r=projectWeek(data,'codex',{...read(50),plan},now,true)!
+  assert.equal(r.sample?.points,5)
+  assert.equal(r.sample?.tokens,700)
+  assert.equal(r.usdRate,11)
+  assert.equal(r.usd,550)
+  assert.equal(r.model,key)
+})
+test('不完整的计价段不当成零美元，1% 以内的小数读数合并后再算',()=>{
+  const plan='Pro 100'
+  const rows=snapshots(plan,[0,.5,1,1.5,2,2.5,3],100,3)
+  const r=projectWeek(rows,'codex',{...read(80),plan},now)!
+  assert.equal(r.sample?.points,2)
+  assert.equal(r.usd,480)
+  const partly=rows.map((p,i)=>i===1||i===2?{...p,covered:0,usd:0}:p)
+  assert.equal(projectWeek(partly,'codex',{...read(80),plan},now)?.usd,undefined)
+})
+test('同套餐同模型七日参考逐期独立采样，不跨周期接续，也不参与当前余额',()=>{
+  const plan='Pro 100', old=now-3600000
+  const range=(length:number,end:number,amount:number,model=key,tier=plan)=>
+    snapshots(tier,Array.from({length},(_,i)=>i),200,amount,end).map(p=>({...p,model,at:p.at-(end===reset?0:7200000)}))
+  const recent=range(6,reset,6)
+  const rows=[...range(6,old,12),...recent,...range(12,old-100000,80,'gpt-6.2-sol'),
+    ...range(12,old-200000,1,key,'Plus'),...range(12,old-300000,2).map(r=>({...r,at:r.at-weekMs}))]
+  assert.equal(weeklyReference(recent,plan,key,now),undefined)
+  assert.deepEqual(weeklyReference(rows.reverse(),plan,key,now),{n:8,low:600,median:900,high:1200})
+  assert.equal(projectWeek(rows,'codex',{...read(25),plan},now,true)?.usd,150)
+  assert.equal(weeklyReference(rows,plan,'mixed',now),undefined)
+})
+test('长上下文按含缓存的单次输入严格大于 272000 判定，累计与区间使用相同价目',()=>{
+  const call=(input:number,prev=0,lastInput=input)=>JSON.stringify({type:'event_msg',timestamp:new Date(now-1000),payload:{
+    type:'token_count',info:{total_token_usage:{input_tokens:input+prev,cached_input_tokens:200000,output_tokens:1000,total_tokens:input+prev+1000},
+      last_token_usage:{input_tokens:lastInput,output_tokens:1000}}}})
+  for(const [input,last,isLong] of [[272000,272000,false],[272001,272001,true],[500000,10000,false]] as const){
+    const parsed=parseCodexRolloutJsonl(call(input,0,last),key)
+    const d=collectInsights([entry(parsed)],now)
+    const expected=((input-200000)*(isLong?16:8)+200000*(isLong ? .8 : .4)+1000*(isLong?60:40))/1e6
+    assert.equal(priceSummary(d,'codex').usd,expected)
+    assert.equal(d.windows[0].usd,expected)
+    assert.equal(d.windows[0].model,key)
+  }
+})
+test('个人里程碑按本地日期，跨天续聊只记一次，周一分周，自动任务和未来日期不计',()=>{
+  const session=(dates:string[],isAutomated=false,source:'agy'|'codex'='codex')=>({
+    ...entry(parseCodexRolloutJsonl('',key)),source,totalTokens:dates.length*100,isAutomated,
+    daily:Object.fromEntries(dates.map(d=>[d,{...emptyDailyBreakdown(),total:100}]))
+  })
+  const entries=[session(['2026-12-18','2026-12-19','2026-12-20','2026-12-21']),
+    session(['2026-12-21','2026-12-22'],false,'agy'),session(['2026-12-17','2026-12-23'],true),session(['2026-12-25'])]
+  const stats=aggregateLedger(entries,new Date(2026,11,23,12).getTime()).lifetime
+  assert.deepEqual(stats.all.milestones,{tokens:600,resumed:2,activeWeeks:1,current:5,longest:5,days:5})
+  assert.equal(stats.codex.milestones.resumed,1)
+  assert.equal(stats.agy.milestones.activeWeeks,0)
+  assert.equal(stats.all.totalTokens,900)
+})
+test('重置时间明显不同或套餐不一致不能拼出完整样本',()=>{
+  const rows=snapshots('Pro 100',[1,2,3,4])
+  const byPlan=rows.map((r,i)=>i%2?{...r,plan:'Plus'}:r)
+  const byTime=rows.map((r,i)=>i%2?{...r,reset:r.reset+50000}:r)
+  for(const records of [byPlan,byTime])assert.equal(projectWeek(records,'codex',read(55),now)?.usd,undefined)
 })

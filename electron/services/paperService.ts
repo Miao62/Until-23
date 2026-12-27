@@ -2,7 +2,7 @@ import type { PaperStream } from './paperStream'
 import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { readMinuteBars } from '../../src/shared/minuteBars'
-import { exampleBook, paperName, paperWindow, stock, validateAccount, type History, type PaperAccount, type Print, type Rates, type Tape, type PaperSession } from '../../src/shared/paperAccount'
+import { exampleBook, PAPER_FULL_DAY_LIMIT, paperWindow, stock, validateAccount, type History, type PaperAccount, type Print, type Rates, type Tape, type PaperSession } from '../../src/shared/paperAccount'
 
 type FetchData = (url: string, signal: AbortSignal, referer?: string) => Promise<string>
 type Instrument = ReturnType<typeof stock>
@@ -61,7 +61,6 @@ export function parseTape(text: string, assets: Instrument[], from: '新浪' | '
   const primary = from === '新浪'
   const ids = new Map(assets.map(a => [primary ? a.sina : tencent(a), a]))
   const quotes: Record<string, Print> = {}
-  const names: Record<string, string> = {}
   const rates: Rates = {}
   for (const line of text.split(/\r?\n/)) {
     const m = /^(?:var hq_str_|v_)([\w.]+)="([^"]+)"/.exec(line.trim())
@@ -72,13 +71,14 @@ export function parseTape(text: string, assets: Instrument[], from: '新浪' | '
     if (primary && code === 'fx_shkdcny' && +fields[8] > .1 && +fields[8] < 3) rates.hkdCny = +fields[8]
     const a = ids.get(code)
     if (!a) continue
-    const name = paperName(a.symbol, fields[primary ? 0 : 1])
-    if (name) names[a.symbol] = name
     const price = +fields[primary ? 1 : 3]
     const prev = +fields[primary ? 26 : 4]
     if (!valid(price) || !valid(prev)) continue
     const time = timeOf(fields[primary ? 3 : 30] ?? '', !primary)
-    const base: Print = { symbol: a.symbol, price, prev, name: name || a.symbol, time, source: from }
+    // The envelope may describe a different session. For the extended
+    // feed validate the two actual exchange stamps in extendedPrint.
+    if ((!primary || session === 'regular') && time && now != null && time > now + 5000) continue
+    const base: Print = { symbol: a.symbol, price, prev, time, source: from }
     if (session === 'regular') {
       const trade = primary && now != null ? tradeAt(fields[25],now) : undefined
       // The first regular print may arrive after 09:30. Don't overwrite
@@ -92,7 +92,7 @@ export function parseTape(text: string, assets: Instrument[], from: '新浪' | '
         prev:session === 'pre' || session === 'overnight' ? price : prev}
     }
   }
-  return { rates, quotes, names }
+  return { rates, quotes }
 }
 
 // Only the saved list of symbols can be requested. Share counts stay local.
@@ -111,15 +111,8 @@ export class PaperService {
   private extendedPoll = 0
   private historySession?: PaperSession
   private chartPrices = new Map<string,Print>()
-  private names = new Map<string,string>()
-  private nextNameLookup = 0
-
-  private rememberName(symbol: string, ...candidates: unknown[]) {
-    const old = this.names.get(symbol)
-    const name = paperName(symbol, old, ...candidates)
-    if (name && name !== old) this.names.set(symbol, name)
-    return name
-  }
+  private readyBars: History = {}
+  private historyPending = false
   constructor(dir: string, private request: FetchData, private stream?: Pick<PaperStream, 'watch' | 'latest' | 'stop'>) {
     this.file = join(dir, 'paper-account.json')
   }
@@ -132,6 +125,7 @@ export class PaperService {
     } catch { throw Error('无法读取模拟账户，原文件已保留') }
   }
   save(input: PaperAccount) {
+    if (!this.book && existsSync(this.file)) this.read() // preserve a damaged original
     const next = validateAccount(input)
     const temp = this.file + '.tmp'
     try {
@@ -143,9 +137,6 @@ export class PaperService {
     this.fxAt = 0
     this.historyExpiry = 0
     this.book = next
-    const keep = new Set(next.positions.map(p => p.symbol))
-    for (const symbol of this.names.keys()) if (!keep.has(symbol)) this.names.delete(symbol)
-    this.nextNameLookup = 0
     return next
   }
   stop() {
@@ -154,6 +145,8 @@ export class PaperService {
     this.controller = new AbortController()
     this.pending = undefined
     this.historyJob = undefined
+    this.historyPending = false
+    this.readyBars = {}
     this.next = 0
     this.failures = 0
     this.pollAfter = 0
@@ -164,6 +157,13 @@ export class PaperService {
     if (this.pending) return this.pending
     const assets = (this.read() ?? exampleBook).positions.map(row => stock(row.symbol))
     const window = paperWindow(now)
+    if ((this.last?.received ?? 0) > now + 5000 || this.next > now + 60_000) {
+      // A wall-clock rollback must not lock out fresh ticks or leave a
+      // future value as the price floor until the clock catches up.
+      this.stop()
+      this.last = undefined
+      this.fxAt = this.historyExpiry = 0
+    }
     if (this.last?.session !== window.session) {
       this.next = this.pollAfter = this.extendedPoll = this.failures = 0
     }
@@ -196,33 +196,26 @@ export class PaperService {
         : session === 'regular' ? tick.prev ?? (sameSession ? last?.prev : undefined)
         : (sameSession ? last?.close : undefined) ?? tick.prev ?? (sameSession ? last?.prev : undefined)
       if (prev) streamQuotes[a.symbol] = {
-        symbol: a.symbol, price: tick.price, time: tick.time, name: last?.name ?? a.symbol,
+        symbol: a.symbol, price: tick.price, time: tick.time,
         prev: last && Math.abs(last.prev - prev) < 0.001 ? last.prev : prev,
         source:'Yahoo', period:session, close:extended ? (session === 'post' ? tick.prev ?? last?.close : prev) : undefined
       }
     }
     const canPoll = now >= this.pollAfter && (!extended || now >= this.extendedPoll)
-    // Resolve missing labels in batches, independently of price selection.
-    // Never repeat a metadata-only lookup on the one-second quote timer.
-    const checkNames = canPoll && now >= this.nextNameLookup
-    if (checkNames) this.nextNameLookup = now + 60_000
-    const needsName = (a: Instrument) => checkNames && !this.names.has(a.symbol) && !paperName(a.symbol)
-    const codes = canPoll ? assets.filter(a => !streamQuotes[a.symbol] || needsName(a)).map(a => a.sina) : []
+    const codes = canPoll ? assets.filter(a => !streamQuotes[a.symbol]).map(a => a.sina) : []
     if (fxDue && canPoll) codes.push('fx_susdcny','fx_shkdcny')
     if (extended && codes.length) this.extendedPoll = now + 5000
     const primary = codes.length ? await this.request('https://hq.sinajs.cn/list=' + codes.join(','), signal,
       'https://finance.sina.com.cn/').catch(() => '') : ''
     signal.throwIfAborted()
-    const { rates, quotes, names } = parseTape(primary, assets, '新浪', now)
-    for (const [symbol, name] of Object.entries(names)) this.rememberName(symbol, name)
+    const { rates, quotes } = parseTape(primary, assets, '新浪', now)
     Object.assign(quotes, streamQuotes)
-    const missed = assets.filter(a => !quotes[a.symbol] || needsName(a))
+    const missed = assets.filter(a => !quotes[a.symbol])
     if (missed.length && canPoll) {
       const raw = await this.request('https://qt.gtimg.cn/q=' + missed.map(tencent).join(','), signal,
         'https://gu.qq.com/').catch(() => '')
       signal.throwIfAborted()
       const backup = parseTape(raw, missed, '腾讯', now)
-      for (const [symbol, name] of Object.entries(backup.names)) this.rememberName(symbol, name)
       for (const [symbol, quote] of Object.entries(backup.quotes)) quotes[symbol] ??= quote
     }
     const waiting: string[] = []
@@ -234,7 +227,7 @@ export class PaperService {
         const chart = this.chartPrices.get(a.symbol)
         if (chart && chart.period === session && chart.time! >= start && chart.time! <= now &&
             now-chart.time! < 120000 && (!q?.time || chart.time! > q.time)) {
-          q = {...chart, name:q?.name ?? p?.name ?? chart.name}
+          q = chart
         }
       }
       // Sparse extended-hours prints can stay unchanged for minutes. Keep
@@ -249,8 +242,7 @@ export class PaperService {
           }
         }
       }
-      const name = this.rememberName(a.symbol, q?.name, p?.name)
-      if (q) quotes[a.symbol] = name && name !== q.name ? { ...q, name } : q
+      if (q) quotes[a.symbol] = q
       if (extended && (q?.period !== session || !q.time || q.time < start)) waiting.push(a.symbol)
     }
     const hasRates = rates.hkdCny && rates.usdCny
@@ -262,54 +254,81 @@ export class PaperService {
     this.next = open ? now + 750 : failed ? this.pollAfter : now + (missing.length ? 10000 : 60000)
     if (hasRates) this.fxAt = now
     else if (fxDue && canPoll) this.fxAt = now - 50000
+    // Send the first ready bars with a tick while slow symbols are still
+    // loading. The full response is returned once by history().
+    const recent = this.readyBars
+    this.readyBars = {}
     return this.last = {
-      open, session, waiting, quotes, names: Object.fromEntries(this.names), rates: { ...this.last?.rates, ...rates }, missing,
+      ...(Object.keys(recent).length ? {recent} : {}),
+      open, session, waiting, quotes, rates: { ...this.last?.rates, ...rates }, missing,
       cachedFx: fxDue ? !hasRates : this.last?.cachedFx,
       received: failed ? (this.last?.received ?? 0) : now
     }
   }
   history(now = Date.now()): Promise<History> {
     const {session,start} = paperWindow(now)
-    if (this.historyJob && this.historySession === session && now < this.historyExpiry) return this.historyJob
+    if (this.historyJob && this.historySession === session && (this.historyPending || (now < this.historyExpiry && this.historyExpiry - now <= 300000))) return this.historyJob
     this.historySession = session
     const extended = session !== 'regular' && session !== 'closed'
     const assets = (this.read() ?? exampleBook).positions.map(row => stock(row.symbol))
-    // Larger books use the local series. Don't fan out dozens of requests.
-    if (assets.length > 12) return Promise.resolve({})
+    // Bound concurrency even for large books. Only request the short
+    // window for these, then let local samples take over.
+    const short = assets.length > PAPER_FULL_DAY_LIMIT && session !== 'closed'
+    const range = short ? 'period1=' + (Math.floor(now/1000)-1200) + '&period2=' + Math.ceil(now/1000) : 'range=1d'
+    this.readyBars = {}
+    this.historyPending = true
     const signal = this.controller.signal
     const history: History = {}
     const worker = async () => {
-      while (assets.length && !signal.aborted) {
+      while (assets.length && !signal.aborted && this.historySession === session) {
         const a = assets.shift()!
-        const url = 'https://query1.finance.yahoo.com/v8/finance/chart/' + encodeURIComponent(a.yahoo) + '?interval=1m&range=1d' +
-          (extended ? '&includePrePost=true' : '')
+        const url = 'https://query1.finance.yahoo.com/v8/finance/chart/' + encodeURIComponent(a.yahoo) + '?interval=1m&' + range +
+          (extended || (session === 'regular' && now - start < 300000) ? '&includePrePost=true' : '')
         try {
-          const raw = JSON.parse(await this.request(url, signal))
-          const meta = raw?.chart?.result?.[0]?.meta
-          if (signal.aborted || meta?.symbol?.toUpperCase() !== a.yahoo) continue
-          const name = this.rememberName(a.symbol, meta.shortName, meta.longName)
-          // A closed market reuses its last tape for a minute. Show metadata
-          // from a late chart response without changing the trade or its time.
-          if (name && this.last && this.last.names?.[a.symbol] !== name) {
-            this.last = {...this.last, names: {...this.last.names, [a.symbol]: name}}
+          let raw
+          try {
+            raw = JSON.parse(await this.request(url, signal))
+          } catch {
+            if (signal.aborted || short || this.historySession !== session) continue
+            raw = JSON.parse(await this.request(url.replace('query1.', 'query2.'), signal))
           }
+          const data = raw?.chart?.result?.[0]
+          const meta = data?.meta
+          if (signal.aborted || this.historySession !== session || meta?.symbol?.toUpperCase() !== a.yahoo) continue
           const bars = readMinuteBars('yahoo', raw, now)
           const last = bars.at(-1)
           if (!last) continue
-          history[a.symbol] = bars.map(b => ({ time:b.time, value:b.close }))
+          // Yahoo can append the latest trade with second precision.
+          // The shared OHLC parser buckets it into its minute for candles.
+          const times = data?.timestamp
+          const ts = Array.isArray(times) ? Number(times.at(-1)) * 1000 : NaN
+          const exact = ts > last.time && ts < last.time + 60000 && ts <= now &&
+            Number(data?.indicators?.quote?.[0]?.close?.at(-1)) === last.close
+          const points = bars.map(b => ({ time:b.time, value:b.close, open:b.open,
+            ...(b === last && exact ? {tradeAt:ts} : {}) }))
+          history[a.symbol] = points
+          this.readyBars[a.symbol] = points.slice(-7)
           // A minute close can fill in a quiet security. Preserve minute
           // precision and reject yesterday's bars in the overnight session.
           const prev = session === 'post' ? meta.previousClose : meta.regularMarketPrice
           if (extended && last.time >= start && last.time > (this.chartPrices.get(a.symbol)?.time ?? 0)
               && valid(last.close) && valid(prev)) {
-            this.chartPrices.set(a.symbol,{symbol:a.symbol,name:a.symbol,price:last.close,prev,
+            this.chartPrices.set(a.symbol,{symbol:a.symbol,price:last.close,prev,
               time:last.time,source:'Yahoo',period:session,close:meta.regularMarketPrice})
           }
         } catch { /* per-second data is independent of chart history */ }
       }
     }
-    this.historyExpiry = now + 60000
-    this.historyJob = Promise.all([worker(), worker(), worker()]).then(() => history)
+    this.historyExpiry = now + (short ? 300000 : 60000)
+    // A typical five-position book can warm up in one round trip.
+    const concurrency = Math.min(assets.length, short ? 3 : 5)
+    this.historyJob = Promise.all(Array.from({length:concurrency}, worker)).then(() => {
+      if (!signal.aborted && this.historySession === session) {
+        this.historyPending = false
+        this.readyBars = {}
+      }
+      return history
+    })
     return this.historyJob
   }
 }

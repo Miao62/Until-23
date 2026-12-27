@@ -1,4 +1,5 @@
-import {readFileSync,renameSync,writeFileSync,existsSync} from 'node:fs'
+import { LocalDocument } from '../safeFile'
+import { existsSync } from 'node:fs'
 import {isAbsolute,join} from 'node:path'
 import {studioDefaults,type Config,type Mode} from '../../src/shared/studio'
 import { validLocation } from '../../src/shared/astroLocation'
@@ -14,13 +15,17 @@ export function validate(c:Config){
 }
 export class Preferences{
   file:string
+  private readonly document: LocalDocument
+  get warning() { return this.document.warning }
   config={...studioDefaults}
   bounds:Partial<Record<Mode,Electron.Rectangle>>={}
   constructor(dir:string){
     this.file=join(dir,'studio.json')
-    if(existsSync(this.file)){
-      try{
-        const data = JSON.parse(readFileSync(this.file, 'utf8'))
+    this.document = new LocalDocument(this.file)
+    this.document.read(value => {
+        if (!value || typeof value !== 'object' || Array.isArray(value)) throw Error('Invalid preferences')
+        const data = value as { config?: Partial<Config> & { Sol?: string }; bounds?: unknown }
+        if (data.config != null && (typeof data.config !== 'object' || Array.isArray(data.config))) throw Error('Invalid config')
         const { Sol: legacySol, ...saved } = data.config ?? {}
         if (legacySol !== undefined && saved.Astra === undefined) {
           saved.Astra = legacySol === 'gpt-6.2-sol' ? studioDefaults.Astra : legacySol
@@ -30,12 +35,12 @@ export class Preferences{
         if (!validLocation(saved.astroLocation)) delete saved.astroLocation
         this.config = { ...studioDefaults, ...saved }
         this.bounds=Object.fromEntries(Object.entries(data.bounds??{}).filter(([,r]:[string,any])=>r&&['x','y','width','height'].every(k=>Number.isFinite(r[k]))))
-      }catch{/* A partially written preferences file does not affect daily history. */}
-    }
+        return true
+    })
   }
   patch(p:Partial<Config>){
     if(Object.keys(p).some(k=>!Object.hasOwn(studioDefaults,k)))throw Error('未知配置')
     const next={...this.config,...p};validate(next);this.write(next);this.config=next
   }
-  write(config=this.config){writeFileSync(this.file+'.tmp',JSON.stringify({config,bounds:this.bounds}),{flush:true});renameSync(this.file+'.tmp',this.file)}
+  write(config=this.config){ this.document.write({config,bounds:this.bounds}) }
 }

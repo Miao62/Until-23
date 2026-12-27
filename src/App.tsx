@@ -1,14 +1,16 @@
+import { focusAt, idleFocus, type FocusCommand } from './shared/focus'
+import { emptyRoster } from './shared/projects'
+import { ProjectTrail } from './components/ProjectTrail'
+import { useCoarseClock, useSecondClock } from './components/useClock'
+import { deferredPage } from './components/deferredPage'
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import { AnimatePresence, MotionConfig, motion } from 'framer-motion'
 import {
-  Orbit, PanelLeftOpen, PanelLeftClose, Gauge, MessagesSquare, Clock3,
+  Route, Orbit, PanelLeftOpen, PanelLeftClose, Gauge, MessagesSquare, Clock3,
   ChevronRight, GitBranch, ArrowUpRight, Check, CircleDot, Grid2X2,
   Minimize2, Minus, Pin, Settings2, Sunrise, X, TrendingUp, Cpu, Search,
   Cloud, Smartphone, ClipboardList, Command as CmdIcon, Square, Copy, Maximize, Shrink, MoreHorizontal, Play, Pause, RotateCcw, Sunset
 } from 'lucide-react'
-import { DrivePage } from './components/DrivePage'
-import { TransferPage } from './components/TransferPage'
-import { SkyView } from './components/SkyView'
 import { observeState } from './shared/updates'
 import { moonLight } from './shared/astronomy'
 import type { LucideIcon } from 'lucide-react'
@@ -22,10 +24,30 @@ import { Goals } from './components/Goals'
 import { Days } from './components/Days'
 import { SettingsPanel } from './components/Settings'
 import { Mini } from './components/Mini'
-import { QuotaPage, RoomPage, useSecondClock } from './components/StudioPages'
-import { MarketPage, SystemPage, SearchPage } from './components/ExtendedPages'
 import { StudioSettings } from './components/StudioSettings'
 import { ClipPage, CommandPalette, FocusSoundDock, SunsetWrapup, soundscape, fmtTimer, type FocusTimerState } from './components/PowerPages'
+
+const extended = () => import('./components/ExtendedPages')
+const dashboard = () => import('./components/StudioPages')
+const MarketPage = deferredPage(async () => (await extended()).MarketPage)
+const SystemPage = deferredPage(async () => (await extended()).SystemPage)
+const SearchPage = deferredPage(async () => (await extended()).SearchPage)
+const QuotaPage = deferredPage(async () => (await dashboard()).QuotaPage)
+const RoomPage = deferredPage(async () => (await dashboard()).RoomPage)
+const SkyView = deferredPage(async () => (await import('./components/SkyView')).SkyView)
+const DrivePage = deferredPage(async () => memo((await import('./components/DrivePage')).DrivePage))
+const TransferPage = deferredPage(async () => memo((await import('./components/TransferPage')).TransferPage))
+const warmPage: Partial<Record<Tab, () => Promise<unknown>>> = {
+  market: MarketPage.warm, system: SystemPage.warm, search: SearchPage.warm, quota: QuotaPage.warm,
+  room: RoomPage.warm, drive: DrivePage.warm, transfer: TransferPage.warm, sky: SkyView.warm
+}
+
+// Pick only the immutable IPC slices this page renders. The component props
+// are typed as Pick<Studio,...> so additional dependencies are explicit.
+function useSlices<const K extends keyof Studio>(studio: Studio | undefined, ...keys: K[]) {
+  return useMemo(() => Object.fromEntries(keys.map(key => [key, studio?.[key]])) as Pick<Studio, K>,
+    keys.map(key => studio?.[key]))
+}
 
 const navIcons: Record<Tab, LucideIcon> = {
   today: Clock3,
@@ -60,25 +82,26 @@ function Brand() {
   return <span className="brand"><svg viewBox="0 0 30 30" aria-hidden="true"><path d="M7.2 15a7.8 7.8 0 0 1 15.6 0M4 16h22M7.5 20h15M11 24h8" fill="none" stroke="currentColor" strokeWidth="1.65" strokeLinecap="round" /><circle cx="23.1" cy="6.4" r="1.05" fill="currentColor" /></svg>Until 23</span>
 }
 
-function useCoarseClock() {
-  const [now, setNow] = useState(Date.now)
-  useEffect(() => {
-    const sync = () => setNow(Date.now())
-    const timer = setInterval(sync, 15_000)
-    window.addEventListener('focus', sync)
-    document.addEventListener('visibilitychange', sync)
-    return () => {
-      clearInterval(timer)
-      window.removeEventListener('focus', sync)
-      document.removeEventListener('visibilitychange', sync)
-    }
-  }, [])
-  return now
-}
+const QuickFocus = memo(function QuickFocus({ timer, toggle, reset }: {
+  timer: FocusTimerState; toggle: () => void; reset: () => void
+}) {
+  const now = useSecondClock(timer.running)
+  const focusTimer = focusAt(timer, now)
+  const inSession = timer.running || timer.pausedMs !== undefined
+  const focusAction = timer.running ? '暂停专注' : inSession ? '继续专注' : '开始专注'
+  return <div className={'focus-pill' + (inSession ? ' active' : '')}>
+    <button onClick={toggle} aria-label={focusAction} title={focusAction + (timer.label ? ' · ' + timer.label : '')}>
+      {timer.running ? <Pause size={12} fill="currentColor" /> : <Play size={12} fill="currentColor" />}
+      {inSession ? (timer.running ? '' : '继续 ') + fmtTimer(focusTimer.remainingSec) : '专注 ' + Math.round(timer.totalSec / 60) + ' 分钟'}
+    </button>
+    {inSession && <button title="重置专注" aria-label="重置专注" onClick={reset}><RotateCcw size={12}/></button>}
+    {inSession && <i style={{ width: (1 - focusTimer.remainingSec / focusTimer.totalSec) * 100 + '%' }} />}
+  </div>
+})
 
 const TodayView = memo(function TodayView({
   settings, days, astroLocation, openingAnimations, aiEnabled, quotaRings, quotaCount, marketPulse, viewSwitch, act, finish, go,
-  focusTimer, soundPlaying, soundLevels, soundBrainwave, soundBrainwaveLevel,
+  focusTimer: timer, soundPlaying, soundLevels, soundBrainwave, soundBrainwaveLevel, projectName, onProjects,
   onStartFocus, onToggleFocus, onResetFocus, onLabelChange, onToggleSound, onSoundLevel, onApplyPreset, onBrainwave, onBrainwaveLevel, onOpenWrapup
 }: {
   settings: Settings
@@ -93,6 +116,8 @@ const TodayView = memo(function TodayView({
   act: (action: Action) => Promise<boolean>
   finish: (key: string) => Promise<void>
   go: (tab: Tab, expand?: boolean) => void
+  projectName?: string
+  onProjects: () => void
   focusTimer: FocusTimerState
   soundPlaying: boolean
   soundLevels: Record<SoundId, number>
@@ -110,18 +135,32 @@ const TodayView = memo(function TodayView({
   onOpenWrapup: () => void
 }) {
   const now = useSecondClock()
+  const focusTimer = focusAt(timer, now)
   const obsRef = useRef<HTMLElement>(null)
   const key = dayKey(now), day = days[key], t = timing(now, settings, day)
   const atmosphere = phase(now, t.over), { label, Icon } = phases[atmosphere]
   const date = new Date(atTime(key, '12:00'))
   const dateText = date.toLocaleDateString('zh-CN', { month: 'long', day: 'numeric' }) + ' · ' + date.toLocaleDateString('zh-CN', { weekday: 'long' })
 
+  const pointer = useRef({ frame: 0, x: 0, y: 0 })
+  useEffect(() => {
+    const cursor = pointer.current
+    return () => cancelAnimationFrame(cursor.frame)
+  }, [])
   const onObsMove = (e: React.MouseEvent<HTMLElement>) => {
+    const cursor = pointer.current
+    cursor.x = e.clientX
+    cursor.y = e.clientY
+    if (!cursor.frame) cursor.frame = requestAnimationFrame(paintPointer)
+  }
+  const paintPointer = () => {
+    const cursor = pointer.current
+    cursor.frame = 0
     const el = obsRef.current
     if (!el) return
     const rect = el.getBoundingClientRect()
-    const rx = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width))
-    const ry = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height))
+    const rx = Math.max(0, Math.min(1, (cursor.x - rect.left) / rect.width))
+    const ry = Math.max(0, Math.min(1, (cursor.y - rect.top) / rect.height))
     const nx = (rx - 0.5) * 2
     const ny = (ry - 0.5) * 2
     const deg = Math.atan2(ry - 0.56, rx - 0.5) * 180 / Math.PI + 90
@@ -136,6 +175,8 @@ const TodayView = memo(function TodayView({
     el.dataset.my = ry.toFixed(3)
   }
   const onObsLeave = () => {
+    cancelAnimationFrame(pointer.current.frame)
+    pointer.current.frame = 0
     const el = obsRef.current
     if (!el) return
     el.style.setProperty('--px', '0px')
@@ -184,6 +225,9 @@ const TodayView = memo(function TodayView({
       transition={openingAnimations ? { duration: 0.34, delay: 0.08, ease: EASE_SILK } : { duration: 0 }}
     >
       <div className="wake-row"><span className="wake-item"><Sunrise size={15} /><span>首次唤醒</span><b>{day ? clock(day.wake) : '—'}</b></span>
+        <button className="trail-open" onClick={onProjects} title={'项目轨迹 · ' + (projectName ?? '未归类')} aria-haspopup="dialog">
+          <Route size={14}/>项目轨迹{projectName && <span> · {projectName}</span>}
+        </button>
         <motion.button whileTap={{ scale: 0.96 }} className={'finish ' + (day?.finish ? 'finished' : '')}
           onClick={() => void finish(key)} disabled={!!day?.finish} title={day?.finish ? clock(day.finish.at) + ' 已收工' : '记录今日结束时间'}>
           {day?.finish ? <><Check size={12} />{clock(day.finish.at)} 已收工</> : <>今日收工<ArrowUpRight size={12} /></>}</motion.button></div>
@@ -283,7 +327,7 @@ const MiniShell = memo(function MiniShell({
   const now = useSecondClock()
   const key = dayKey(now), t = timing(now, settings, days[key])
   return <motion.div className="mini-wrap" initial={{ opacity: 0, scale: 0.93 }} animate={{ opacity: 1, scale: 1 }} transition={{ duration: 0.18, ease: EASE_SILK }}>
-    <Mini t={t} restore={restore} focus={focus} soundPlaying={soundPlaying} />
+    <Mini t={t} restore={restore} focus={focusAt(focus, now)} soundPlaying={soundPlaying} />
     {alert && <i className={'mini-light signal ' + alert} />}
   </motion.div>
 })
@@ -296,6 +340,17 @@ const pageVariants = {
 
 export default function App() {
   const [snap, setSnap] = useState<Snapshot | null>(null)
+  const marketProps = useSlices(snap?.studio, 'market', 'macro', 'fed', 'portfolio', 'config', 'navigation')
+  const quotaProps = useSlices(snap?.studio, 'quota', 'codexAccounts', 'usage', 'config', 'navigation')
+  const searchProps = useSlices(snap?.studio, 'search')
+  const clipProps = useSlices(snap?.studio, 'clip', 'config')
+  const roomProps = useSlices(snap?.studio, 'room', 'cli')
+  const tabToWarm = snap?.studio.tab
+  useEffect(() => {
+    // The transition already has an exit phase. Read the local chunk then,
+    // before the entering panel mounts.
+    if (tabToWarm) void warmPage[tabToWarm]?.().catch(() => {})
+  }, [tabToWarm])
   const [sharing, setSharing] = useState(false)
   useEffect(() => window.until.onSharing(setSharing), [])
   const [prefs, setPrefs] = useState(false)
@@ -306,9 +361,25 @@ export default function App() {
   const [message, setMessage] = useState('')
   const [problem, setProblem] = useState('')
   const [searchFocusTick, setSearchFocusTick] = useState(0)
-  const [focusTimer, setFocusTimer] = useState<FocusTimerState>({
-    running: false, totalSec: 25 * 60, remainingSec: 25 * 60, startedAt: 0, label: ''
-  })
+  const [projectsOpen, setProjectsOpen] = useState(false)
+  const [roster, setRoster] = useState(emptyRoster)
+  const openProjects = useCallback(() => setProjectsOpen(true), [])
+  const closeProjects = useCallback(() => setProjectsOpen(false), [])
+  const openWrapup = useCallback(() => setWrapupOpen(true), [])
+  const [label, setLabel] = useState<string>()
+  const currentLabel = useRef('')
+  const focusTimer = useMemo(() => {
+    const timer = snap?.focusTimer ?? idleFocus()
+    return label === undefined || label === timer.label ? timer : { ...timer, label }
+  }, [snap?.focusTimer, label])
+  currentLabel.current = focusTimer.label
+  useEffect(() => {
+    let active = true
+    void window.until.project({ type: 'list' }).then(value => {
+      if (active) setRoster(value)
+    }).catch(() => { if (active) setMessage('暂时无法读取项目关联') })
+    return () => { active = false }
+  }, [])
   const [soundPlaying, setSoundPlaying] = useState(false)
   const [soundLevels, setSoundLevels] = useState<Record<SoundId, number>>(() => soundscape.getState().levels)
   const [soundBrainwave, setSoundBrainwave] = useState<BrainwaveId>(() => soundscape.getState().brainwave)
@@ -342,6 +413,12 @@ export default function App() {
     catch (e) { setMessage((e as Error).message.replace(/^.*?Error: /, '')); return false }
   }, [])
 
+  useEffect(() => {
+    if (!prefs) return
+    void command({ type: 'settingsOpen', opened: true })
+    return () => { void command({ type: 'settingsOpen', opened: false }) }
+  }, [prefs, command])
+
   const copy = useCallback(async (text: string) => {
     try { await navigator.clipboard.writeText(text); setMessage('已复制') }
     catch { setMessage('无法写入剪贴板') }
@@ -349,9 +426,13 @@ export default function App() {
 
   useEffect(() => {
     const off = observeState(window.until, setSnap, e => setProblem(String(e)))
-    const offPalette = window.until.onPalette(() => { setWrapupOpen(false); setPaletteOpen(true) })
+    const offPalette = window.until.onPalette(() => { setProjectsOpen(false); setWrapupOpen(false); setPaletteOpen(true) })
     return () => { off(); offPalette() }
   }, [])
+
+  useEffect(() => {
+    if (snap?.storageWarning) setMessage(snap.storageWarning)
+  }, [snap?.storageWarning])
 
   useEffect(() => {
     if (!message) return
@@ -367,6 +448,7 @@ export default function App() {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (projectsOpen) return
       if (e.key === 'F11') {
         e.preventDefault()
         void window.until.fullscreen()
@@ -395,72 +477,40 @@ export default function App() {
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [go, paletteOpen, wrapupOpen, snap?.fullscreen, snap?.studio.config.aiEnabled])
+  }, [go, paletteOpen, wrapupOpen, projectsOpen, snap?.fullscreen, snap?.studio.config.aiEnabled])
 
   const act = useCallback(async (action: Action) => {
     try { await window.until.act(action); return true }
     catch (e) { setMessage((e as Error).message.replace(/^.*?Error: /, '')); return false }
   }, [])
 
-  // The timer only drives display refresh. Elapsed time comes from the deadline.
-  useEffect(() => {
-    if (!focusTimer.running || !focusTimer.endAt) return
-    const { endAt, totalSec, startedAt, label } = focusTimer
-    const id = setInterval(() => {
-      const now = Date.now()
-      const remainingSec = Math.min(totalSec, Math.ceil((endAt - now) / 1000))
-      if (remainingSec > 0) {
-        setFocusTimer(prev => prev.endAt !== endAt || prev.remainingSec === remainingSec ? prev : { ...prev, remainingSec })
-        return
-      }
-      clearInterval(id)
-      setFocusTimer(prev => prev.endAt !== endAt ? prev : {
-        ...prev, running: false, remainingSec: totalSec, endAt: undefined, pausedMs: undefined
-      })
-      const mins = Math.max(1, Math.round(totalSec / 60))
-      void act({ type: 'session', key: dayKey(now), start: startedAt, end: endAt, minutes: mins, label })
-        .then(ok => { if (ok) setMessage('心流专注 ' + mins + ' 分钟完成，已记入今日时间带') })
-    }, 1000)
-    return () => clearInterval(id)
-  }, [focusTimer.running, focusTimer.endAt, focusTimer.totalSec, focusTimer.startedAt, focusTimer.label, act])
-
+  const sendFocus = useCallback((message: FocusCommand) => {
+    void window.until.focus(message).catch(e => setMessage((e as Error).message.replace(/^.*?Error: /, '')))
+  }, [])
   const startFocus = useCallback((minutes: number, label?: string) => {
-    const sec = Math.max(60, Math.round(minutes) * 60)
-    const now = Date.now()
-    setFocusTimer(prev => ({
-      running: true,
-      totalSec: sec,
-      remainingSec: sec,
-      startedAt: now, endAt: now + sec * 1000,
-      label: label !== undefined ? label : prev.label
-    }))
-    setMessage(`已开启 ${minutes} 分钟心流专注`)
-  }, [])
-
+    if (label !== undefined) setLabel(label)
+    const length = Math.max(1, Math.round(minutes))
+    sendFocus({ type: 'start', minutes: length, label: label ?? currentLabel.current })
+    setMessage('已开启 ' + length + ' 分钟心流专注')
+  }, [sendFocus])
   const changeFocus = useCallback((pauseOnly: boolean) => {
-    const now = Date.now()
-    setFocusTimer(prev => {
-      if (prev.running) {
-        if (!prev.endAt || prev.endAt <= now) return prev
-        const pausedMs = Math.min(prev.totalSec * 1000, prev.endAt - now)
-        return { ...prev, running: false, endAt: undefined, pausedMs, remainingSec: Math.ceil(pausedMs / 1000) }
-      }
-      if (pauseOnly) return prev
-      return {
-        ...prev, running: true, startedAt: prev.pausedMs === undefined ? now : prev.startedAt,
-        endAt: now + (prev.pausedMs ?? prev.totalSec * 1000), pausedMs: undefined
-      }
-    })
-  }, [])
+    sendFocus({ type: pauseOnly ? 'pause' : 'toggle', label: currentLabel.current })
+  }, [sendFocus])
   const toggleFocus = useCallback(() => changeFocus(false), [changeFocus])
-
-  const resetFocus = useCallback(() => {
-    setFocusTimer(prev => ({ ...prev, running: false, remainingSec: prev.totalSec, endAt: undefined, pausedMs: undefined }))
-  }, [])
-
+  const resetFocus = useCallback(() => sendFocus({ type: 'reset' }), [sendFocus])
   const setFocusLabel = useCallback((label: string) => {
-    setFocusTimer(prev => ({ ...prev, label }))
+    currentLabel.current = label
+    setLabel(label)
   }, [])
+  useEffect(() => {
+    if (label === undefined || label === snap?.focusTimer?.label) return
+    const timer = setTimeout(() => sendFocus({ type: 'label', label }), 120)
+    return () => clearTimeout(timer)
+  }, [label, snap?.focusTimer?.label, sendFocus])
+  useEffect(() => {
+    const done = snap?.focusTimer?.completion
+    if (done && Date.now() - done.at < 24 * 3600_000) setMessage(done.text)
+  }, [snap?.focusTimer?.completion?.at])
 
   const syncSoundUi = useCallback(() => {
     const st = soundscape.getState()
@@ -578,6 +628,17 @@ export default function App() {
   const moonBadge = useMemo(() => Math.round(moonLight(minute * 60000).fraction * 100) + '%', [minute])
   const mktSummary = useMemo(() => snap ? marketSummary(snap.studio.market.quotes) : null, [snap?.studio.market.quotes])
 
+  const view = snap?.data.settings.view
+  const viewSwitch = useMemo(() => <div className="view-switch" role="group" aria-label="视图切换">
+    <Tool icon={CircleDot} name="天穹光环" selected={view === 'halo'} click={() => void act({ type: 'settings', patch: { view: 'halo' } })} />
+    <Tool icon={Grid2X2} name="时间方块" selected={view === 'blocks'} click={() => void act({ type: 'settings', patch: { view: 'blocks' } })} />
+  </div>, [view, act])
+  const readings = snap?.studio.quota.rows
+  const quotaRings = useMemo(() => (['Gemini', 'Claude', 'ChatGPT'] as const).map((brand, i) => {
+    const r = readings?.[i]
+    const pct = r && !r.error ? usable(r.five, coarseNow) ?? usable(r.week, coarseNow) : undefined
+    return { brand, pct }
+  }), [readings, coarseNow])
   if (!snap) return <div className="loading">{problem || 'Until 23'}</div>
 
   const { data, mini, platform } = snap, { settings, days } = data
@@ -589,13 +650,7 @@ export default function App() {
 
   const studio = snap.studio, wide = studio.mode === 'studio', tab = studio.tab
   const inSession = focusTimer.running || focusTimer.pausedMs !== undefined
-  const focusAction = focusTimer.running ? '暂停专注' : inSession ? '继续专注' : '开始专注'
   const total = summary(studio.quota.rows, coarseNow)
-  const quotaRings = (['Gemini', 'Claude', 'ChatGPT'] as const).map((brand, i) => {
-    const r = studio.quota.rows[i]
-    const v = r && !r.error ? usable(r.five, coarseNow) ?? usable(r.week, coarseNow) : undefined
-    return { brand, pct: v }
-  })
   const marketPulse = mktSummary && mktSummary.count > 0
     ? (mktSummary.down === 0 ? `${mktSummary.up} 涨` : mktSummary.up === 0 ? `${mktSummary.down} 跌` : `${mktSummary.up}涨 ${mktSummary.down}跌`)
     : '行情加载'
@@ -629,11 +684,6 @@ export default function App() {
     <Tool icon={Settings2} name="设置" selected={prefs} click={() => setPrefs(p => !p)} />
   </>
 
-  const viewSwitch = <div className="view-switch" role="group" aria-label="视图切换">
-    <Tool icon={CircleDot} name="天穹光环" selected={settings.view === 'halo'} click={() => void act({ type: 'settings', patch: { view: 'halo' } })} />
-    <Tool icon={Grid2X2} name="时间方块" selected={settings.view === 'blocks'} click={() => void act({ type: 'settings', patch: { view: 'blocks' } })} />
-  </div>
-
   const pageKey = prefs ? 'settings' : tab
 
   const isExpanded = !!(snap.maximized || snap.fullscreen)
@@ -665,14 +715,7 @@ export default function App() {
           )}
           <nav aria-label="窗口控制">
             {wide && <div className="quick-session">
-              <div className={'focus-pill' + (inSession ? ' active' : '')}>
-                <button onClick={toggleFocus} aria-label={focusAction} title={focusAction + (focusTimer.label ? ' · ' + focusTimer.label : '')}>
-                  {focusTimer.running ? <Pause size={12} fill="currentColor" /> : <Play size={12} fill="currentColor" />}
-                  {inSession ? (focusTimer.running ? '' : '继续 ') + fmtTimer(focusTimer.remainingSec) : '专注 ' + Math.round(focusTimer.totalSec / 60) + ' 分钟'}
-                </button>
-                {inSession && <button title="重置专注" aria-label="重置专注" onClick={resetFocus}><RotateCcw size={12}/></button>}
-                {inSession && <i style={{ width: (1 - focusTimer.remainingSec / focusTimer.totalSec) * 100 + '%' }} />}
-              </div>
+              <QuickFocus timer={focusTimer} toggle={toggleFocus} reset={resetFocus} />
               <button className="quick-review" title="日落复盘 · 预览并导出今日记录" onClick={() => setWrapupOpen(true)}><Sunset size={15} />复盘</button>
               <i className="tool-divider" />
             </div>}
@@ -777,22 +820,23 @@ export default function App() {
                       onStartFocus={startFocus} onToggleFocus={toggleFocus} onResetFocus={resetFocus}
                       onLabelChange={setFocusLabel} onToggleSound={toggleSound} onSoundLevel={setSoundLevel}
                       onApplyPreset={applySoundPreset} onBrainwave={changeBrainwave} onBrainwaveLevel={changeBrainwaveLevel}
-                      onOpenWrapup={() => setWrapupOpen(true)}
+                      onOpenWrapup={openWrapup}
+                      projectName={roster.projects.find(p => p.id === roster.active)?.name} onProjects={openProjects}
                     />
                     : tab === 'sky' ? <SkyView loc={studio.config.astroLocation} weatherEnabled={studio.config.weatherEnabled} deadline={settings.deadline} send={command} />
                     : tab === 'market'
-                      ? <MarketPage studio={studio} send={command} notify={setMessage} />
+                      ? <MarketPage studio={marketProps} send={command} notify={setMessage} />
                       : tab === 'system'
                         ? <SystemPage telemetry={studio.telemetry} openingEnabled={studio.config.openingAnimations !== false} notify={setMessage} />
                         : tab === 'quota'
-                          ? <QuotaPage studio={studio} send={command} />
+                          ? <QuotaPage studio={quotaProps} send={command} />
                           : tab === 'search'
-                            ? <SearchPage studio={studio} send={command} copy={copy} focusTick={searchFocusTick} />
+                            ? <SearchPage studio={searchProps} send={command} copy={copy} focusTick={searchFocusTick} />
                             : tab === 'drive' ? <DrivePage />
                             : tab === 'transfer' ? <TransferPage />
                             : tab === 'clip'
-                              ? <ClipPage studio={studio} send={command} addGoal={addQuickGoal} notify={setMessage} />
-                              : <RoomPage studio={studio} send={command} copy={copy} />}
+                              ? <ClipPage studio={clipProps} send={command} addGoal={addQuickGoal} notify={setMessage} />
+                              : <RoomPage studio={roomProps} send={command} copy={copy} />}
               </motion.div>
             </AnimatePresence>
           </motion.div>
@@ -813,7 +857,10 @@ export default function App() {
           send={command}
           copy={copy}
         />
+        {projectsOpen && <ProjectTrail aiEnabled={studio.config.aiEnabled} today={key} roster={roster} onRoster={setRoster} close={closeProjects}
+          inProgress={inSession ? focusTimer.projectId ?? '' : undefined} revision={days} />}
         {wrapupOpen && <SunsetWrapup
+          hasProjects={!!roster.projects.length} onProjects={openProjects} projectsOpen={projectsOpen}
           settings={settings}
           day={days[key]}
           quotes={studio.market.quotes}

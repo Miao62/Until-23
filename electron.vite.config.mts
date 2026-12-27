@@ -23,6 +23,6 @@ export default defineConfig({
     base: './',
     plugins: [react()],
     server: { host: '127.0.0.1' },
-    build: { rollupOptions: { input: resolve('index.html') } }
+    build: { minify: 'esbuild', rollupOptions: { input: resolve('index.html') } }
   }
 })

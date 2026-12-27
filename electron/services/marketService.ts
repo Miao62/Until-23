@@ -1,3 +1,4 @@
+import { checkedQuote, freshQuote } from '../../src/shared/quoteQuality'
 import { net, Notification } from 'electron'
 import { MinuteFeed } from './minuteFeed'
 import { randomUUID } from 'node:crypto'
@@ -44,43 +45,44 @@ function initialQuote(asset: MarketAssetDef): MarketQuote {
   }
 }
 
-async function fetchWithTimeout(url: string, headers: Record<string, string>, ms = 6500): Promise<Response> {
+async function fetchWithTimeout(url: string, headers: Record<string, string>, signal: AbortSignal, ms = 6500): Promise<Response> {
   // Keep the deadline effective while reading the response body too.
-  return net.fetch(url, { signal: AbortSignal.timeout(ms), headers, cache: 'no-store' })
+  signal.throwIfAborted()
+  return net.fetch(url, { signal: AbortSignal.any([signal, AbortSignal.timeout(ms)]), headers, cache: 'no-store' })
 }
 
-async function fetchYahooAsset(asset: MarketAssetDef): Promise<MarketQuote> {
+async function fetchYahooAsset(asset: MarketAssetDef, signal: AbortSignal): Promise<MarketQuote> {
   const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(asset.symbol)}?interval=15m&range=1d`
-  const res = await fetchWithTimeout(url, { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36' }, 6000)
+  const res = await fetchWithTimeout(url, { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36' }, signal, 6000)
   if (!res.ok) throw new Error('HTTP ' + res.status)
   const quote = parseYahooChart(asset, await res.json())
   if (!Number.isFinite(quote.price) || quote.price! <= 0) throw Error('无有效报价')
   return { ...quote, source: 'yahoo' }
 }
 
-async function dailyJson(url: string, referer?: string) {
+async function dailyJson(signal: AbortSignal, url: string, referer?: string) {
   const headers: Record<string, string> = { 'User-Agent': 'Mozilla/5.0' }
   if (referer) headers.Referer = referer
-  const response = await fetchWithTimeout(url, headers)
+  const response = await fetchWithTimeout(url, headers, signal)
   if (!response.ok) throw Error('HTTP ' + response.status)
   return response.json()
 }
 
-async function fetchDailyBars(asset: MarketAssetDef): Promise<DailyBar[]> {
+async function fetchDailyBars(asset: MarketAssetDef, signal: AbortSignal): Promise<DailyBar[]> {
   const url = 'https://query1.finance.yahoo.com/v8/finance/chart/' + encodeURIComponent(asset.symbol) + '?interval=1d&range=6mo'
-  const primary = await dailyJson(url).then(yahooDaily).catch(() => [])
+  const primary = await dailyJson(signal, url).then(yahooDaily).catch(() => [])
   // Some symbols return HTTP 200 with only a partial history.
   if (coversSixMonths(primary, asset.group === 'crypto')) return primary
   let secondary: DailyBar[]
   if (asset.group === 'crypto') {
-    secondary = await dailyJson('https://api.kraken.com/0/public/OHLC?pair=XBTUSD&interval=1440').then(krakenDaily).catch(() => [])
+    secondary = await dailyJson(signal, 'https://api.kraken.com/0/public/OHLC?pair=XBTUSD&interval=1440').then(krakenDaily).catch(() => [])
   } else if (asset.group === 'asia') {
     const symbol = asset.id === 'hsi' ? 'hkHSI' : asset.sina
-    secondary = await dailyJson('https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param=' + symbol + ',day,,,190,qfq')
+    secondary = await dailyJson(signal, 'https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param=' + symbol + ',day,,,190,qfq')
       .then(raw => tencentDaily(raw, symbol)).catch(() => [])
   } else {
     const symbol = asset.sina.slice(3)
-    secondary = await dailyJson('https://stock2.finance.sina.com.cn/futures/api/json.php/GlobalFuturesService.getGlobalFuturesDailyKLine?symbol=' + symbol,
+    secondary = await dailyJson(signal, 'https://stock2.finance.sina.com.cn/futures/api/json.php/GlobalFuturesService.getGlobalFuturesDailyKLine?symbol=' + symbol,
       'https://finance.sina.com.cn/').then(sinaDaily).catch(() => [])
   }
   return secondary.length > primary.length ? secondary : primary
@@ -89,6 +91,7 @@ async function fetchDailyBars(asset: MarketAssetDef): Promise<DailyBar[]> {
 async function fetchSinaSubset(
   assets: readonly MarketAssetDef[],
   prevMap: Map<string, MarketQuote>,
+  signal: AbortSignal,
   timeoutMs = 3500
 ): Promise<Map<MarketAssetId, MarketQuote>> {
   const codes = assets.map(a => a.sina).filter(Boolean).join(',')
@@ -96,7 +99,7 @@ async function fetchSinaSubset(
   const res = await fetchWithTimeout(
     `https://hq.sinajs.cn/list=${codes}`,
     { 'User-Agent': 'Mozilla/5.0', Referer: 'https://finance.sina.com.cn/' },
-    timeoutMs
+    signal, timeoutMs
   )
   if (!res.ok) throw new Error('Sina HTTP ' + res.status)
   const buf = Buffer.from(await res.arrayBuffer())
@@ -105,12 +108,12 @@ async function fetchSinaSubset(
   return parseSinaLines(text, prevMap)
 }
 
-async function fetchLiveBtcTicker(prev?: MarketQuote, timeoutMs = 2600): Promise<MarketQuote> {
+async function fetchLiveBtcTicker(signal: AbortSignal, prev?: MarketQuote, timeoutMs = 2600): Promise<MarketQuote> {
   try {
     const res = await fetchWithTimeout(
       'https://data-api.binance.vision/api/v3/ticker/24hr?symbol=BTCUSDT',
       { 'User-Agent': 'Mozilla/5.0' },
-      timeoutMs
+      signal, timeoutMs
     )
     if (!res.ok) throw new Error('Binance HTTP ' + res.status)
     return parseBinanceBtcTicker(BTC_ASSET, await res.json(), prev)
@@ -118,18 +121,18 @@ async function fetchLiveBtcTicker(prev?: MarketQuote, timeoutMs = 2600): Promise
     const res = await fetchWithTimeout(
       'https://api.kraken.com/0/public/Ticker?pair=XBTUSD',
       { 'User-Agent': 'Mozilla/5.0' },
-      timeoutMs
+      signal, timeoutMs
     )
     if (!res.ok) throw new Error('Kraken HTTP ' + res.status)
     return parseKrakenBtcTicker(BTC_ASSET, await res.json(), prev)
   }
 }
 
-async function fetchKrakenBtcFallback(): Promise<MarketQuote> {
+async function fetchKrakenBtcFallback(signal: AbortSignal): Promise<MarketQuote> {
   const res = await fetchWithTimeout(
     'https://api.kraken.com/0/public/OHLC?pair=XBTUSD&interval=15',
     { 'User-Agent': 'Mozilla/5.0' },
-    7000
+    signal, 7000
   )
   if (!res.ok) throw new Error('Kraken HTTP ' + res.status)
   return parseKrakenBtc(BTC_ASSET, await res.json())
@@ -159,7 +162,7 @@ export class MarketService {
     busy: false,
     updatedAt: 0,
     next: Date.now() + ACTIVE_INTERVAL_MS,
-    sourceLabel: '双通道实时行情',
+    sourceLabel: '等待行情',
     liveIds: openLiveAssetIds(MARKET_ASSETS)
   }
   private minutes = new MinuteFeed(async (url, signal, referer) => {
@@ -187,11 +190,31 @@ export class MarketService {
   private timer?: NodeJS.Timeout
   private liveTimer?: NodeJS.Timeout
   private generation = 0
+  private requests = new AbortController()
+  private cancelRequests() {
+    this.generation++
+    this.requests.abort()
+    this.requests = new AbortController()
+    this.dailyPending = undefined
+    this.state.busy = false
+    for (const feed of Object.values(this.feeds)) feed.busy = false
+  }
   private feeds = {
     btc: { busy: false, retryAt: 0, failures: 0 },
     sina: { busy: false, retryAt: 0, failures: 0 }
   }
   private active = false
+  private summary = false
+  private suspended = false
+  get hasAlerts() { return this.state.alerts.some(a => a.active) }
+  private get scheduled() { return !this.suspended && (this.active || this.summary || this.hasAlerts) }
+
+  recover() {
+    if (!this.scheduled || this.closed) return
+    if (this.active) this.liveTick()
+    const age = Date.now() - this.state.updatedAt
+    if (age < 0 || age > 20_000 || this.state.quotes.some(q => q.error || !q.at || q.at > Date.now() + 5000)) void this.refresh(false)
+  }
   private closed = false
   private dailyNext = new Map<MarketAssetId, number>()
   private dailyPending?: Promise<void>
@@ -200,9 +223,10 @@ export class MarketService {
     if (this.dailyPending) return this.dailyPending
     const due = MARKET_ASSETS.filter(asset => force || Date.now() >= (this.dailyNext.get(asset.id) ?? 0))
     if (!due.length) return
+    const { signal } = this.requests
     this.dailyPending = Promise.all(due.map(async asset => {
-      const bars = await fetchDailyBars(asset)
-      if (this.closed) return
+      const bars = await fetchDailyBars(asset, signal)
+      if (this.closed || signal.aborted) return
       const previous = this.state.daily?.[asset.id] ?? []
       const latest = bars.at(-1)?.day
       const fresh = latest !== undefined && latest >= (previous.at(-1)?.day ?? '')
@@ -210,7 +234,7 @@ export class MarketService {
       const history = complete ? bars : fresh ? recentDailyBars([...previous, ...bars]) : previous
       this.state.daily = { ...this.state.daily, [asset.id]: history }
       this.dailyNext.set(asset.id, Date.now() + (complete ? 300_000 : ACTIVE_INTERVAL_MS))
-    })).then(() => { if (!this.closed) this.changed() }).finally(() => { this.dailyPending = undefined })
+    })).then(() => { if (!this.closed && !signal.aborted) this.changed() }).finally(() => { if (!signal.aborted) this.dailyPending = undefined })
     return this.dailyPending
   }
 
@@ -244,13 +268,13 @@ export class MarketService {
     const alert: MarketAlert = { id: randomUUID(), assetId, direction, target, active: true }
     this.state.alerts = [alert, ...this.state.alerts.filter(a => !(a.assetId === assetId && a.direction === direction))].slice(0, 20)
     this.saveAlerts()
-    this.changed()
+    this.schedule()
   }
 
   removeAlert(id: string) {
     this.state.alerts = this.state.alerts.filter(a => a.id !== id)
     this.saveAlerts()
-    this.changed()
+    this.schedule()
   }
 
   private evaluateAlerts(quotes: MarketQuote[]) {
@@ -258,7 +282,7 @@ export class MarketService {
     for (const alert of this.state.alerts) {
       if (!alert.active) continue
       const q = quotes.find(item => item.id === alert.assetId)
-      if (!q || q.error || q.price === undefined || !Number.isFinite(q.price)) continue
+      if (!q || q.price === undefined || !freshQuote(q)) continue
       const hit = alert.direction === 'above' ? q.price >= alert.target : q.price <= alert.target
       if (hit) {
         alert.active = false
@@ -287,7 +311,7 @@ export class MarketService {
     let changed = false
     this.state.quotes = this.state.quotes.map(q => {
       const live = open.has(q.id)
-      const stale = q.streaming && q.at !== undefined && now - q.at >= 5_000
+      const stale = q.streaming && (!freshQuote(q, now) || (q.at !== undefined && now - q.at >= 5_000))
       if (q.live === live && !stale) return q
       changed = true
       return { ...q, live, streaming: false, error: stale && live ? '行情延迟，正在重试' : q.error }
@@ -303,16 +327,17 @@ export class MarketService {
   private async pollFeed(key: 'btc' | 'sina', assets: readonly MarketAssetDef[]) {
     const feed = this.feeds[key]
     const started = Date.now()
-    if (feed.busy || started < feed.retryAt) return
+    if (feed.busy || (started < feed.retryAt && feed.retryAt - started <= 8000)) return
     feed.busy = true
     const generation = this.generation
+    const { signal } = this.requests
     const previous = new Map(this.state.quotes.map(q => [q.id, q]))
     const result = new Map<MarketAssetId, MarketQuote>()
     try {
       if (key === 'btc') {
-        result.set('btc', await fetchLiveBtcTicker(previous.get('btc'), 2300))
+        result.set('btc', await fetchLiveBtcTicker(signal, previous.get('btc'), 2300))
       } else {
-        const data = await fetchSinaSubset(assets, previous, 2400)
+        const data = await fetchSinaSubset(assets, previous, signal, 2400)
         for (const a of assets) {
           const q = data.get(a.id)
           if (q) result.set(a.id, q)
@@ -321,7 +346,7 @@ export class MarketService {
     } catch {
       // Missing symbols are handled individually below. Keep their last price for reference.
     } finally {
-      feed.busy = false
+      if (generation === this.generation) feed.busy = false
     }
     if (this.closed || !this.active || generation !== this.generation) return
     const now = Date.now()
@@ -339,8 +364,8 @@ export class MarketService {
         return { ...q, live: true, streaming: false, error: '暂未收到报价' }
       }
       changed = true
-      const next = { ...hit, live: true, streaming: true }
-      fresh.push(next)
+      const next = checkedQuote(q, hit, true, true, now)
+      if (next.streaming) fresh.push(next)
       return next
     })
     if (!changed) return
@@ -354,74 +379,106 @@ export class MarketService {
     this.changed()
   }
 
-  setActive(active: boolean) {
-    if (this.active === active || this.closed) return
+  setActive(active: boolean, summary = false, suspended = false) {
+    if (this.closed || (this.active === active && this.summary === summary && this.suspended === suspended)) return
+    active = active && !suspended
+    const liveChanged = active !== this.active
+    const wasSuspended = this.suspended
+    const resumedSummary = summary && !this.summary
+    if (liveChanged || suspended || (!summary && !this.hasAlerts)) this.cancelRequests()
+    this.summary = summary
+    this.suspended = suspended
+    if (!liveChanged) {
+      this.schedule()
+      const age = Date.now() - this.state.updatedAt
+      if (this.scheduled && (wasSuspended || (resumedSummary && this.state.updatedAt && (age < 0 || age > 20_000)))) this.recover()
+      return
+    }
     this.active = active
     if (!active) this.minutes.sync(false, this.state.quotes)
-    this.generation++
     clearInterval(this.liveTimer)
     this.liveTimer = undefined
     this.state.quotes = this.state.quotes.map(q => ({ ...q, streaming: false }))
     this.schedule()
     if (active) {
       for (const f of Object.values(this.feeds)) { f.failures = 0; f.retryAt = 0 }
-      this.liveTick()
+      this.recover()
       this.liveTimer = setInterval(() => this.liveTick(), LIVE_TICK_MS)
       void this.refreshDaily()
-      if (!this.state.updatedAt || Date.now() - this.state.updatedAt > 20_000) void this.refresh(false)
+    } else if (summary && this.state.updatedAt && Date.now() - this.state.updatedAt > IDLE_INTERVAL_MS) {
+      this.recover()
     }
   }
 
 
   schedule() {
+    const deadline = this.timer ? this.state.next : 0
     clearTimeout(this.timer)
+    this.timer = undefined
     if (this.closed) return
+    if (!this.scheduled) {
+      if (this.state.busy) this.cancelRequests()
+      this.state.next = 0
+      this.changed()
+      return
+    }
     const ms = this.active ? ACTIVE_INTERVAL_MS : IDLE_INTERVAL_MS
-    this.state.next = Date.now() + ms
-    this.timer = setTimeout(() => void this.refresh(false), ms)
+    // Switching pages must never push out a background alert check.
+    const now = Date.now()
+    this.state.next = deadline ? Math.min(deadline, now + ms) : now + ms
+    this.timer = setTimeout(() => {
+      this.timer = undefined
+      void this.refresh(false)
+    }, Math.max(0, this.state.next - now))
     this.changed()
   }
 
   async refresh(manual = true) {
-    if (this.closed) return
+    if (this.closed || this.suspended) return
     if (manual && this.active) this.minutes.sync(true, this.state.quotes, true)
     const daily = (manual || this.active) ? this.refreshDaily(manual) : undefined
     if (this.state.busy) return daily
     this.state.busy = true
     this.changed()
     const generation = this.generation
+    const { signal } = this.requests
     const started = Date.now()
     const previous = new Map<string, MarketQuote>(this.state.quotes.map(q => [q.id, q]))
     const open = new Set(openLiveAssetIds(MARKET_ASSETS, started))
     // Foreground ticks own open symbols. The slow pass handles closed markets,
     // background polling and fallback sources without duplicating live requests.
-    const due = MARKET_ASSETS.filter(a => !this.active || !open.has(a.id) || previous.get(a.id)?.error)
+    const due = MARKET_ASSETS.filter(a => {
+      if (!manual && !this.active && !this.summary) return this.state.alerts.some(alert => alert.active && alert.assetId === a.id)
+      return !this.active || !open.has(a.id) || previous.get(a.id)?.error
+    })
     const primary = due.filter(a => a.sina && open.has(a.id) && !this.active)
     const hits = new Map<MarketAssetId, MarketQuote>()
     try {
       const ticker = async () => {
         if (!this.active && due.some(a => a.id === 'btc')) {
-          const q = await fetchLiveBtcTicker(previous.get('btc'), 4000).catch(() => null)
+          const q = await fetchLiveBtcTicker(signal, previous.get('btc'), 4000).catch(() => null)
           if (q) hits.set('btc', q)
         }
       }
       const sina = async (group: readonly MarketAssetDef[]) => {
         if (!group.length) return
-        const quotes = await fetchSinaSubset(group, previous, 4500).catch(() => null)
+        const quotes = await fetchSinaSubset(group, previous, signal, 4500).catch(() => null)
         for (const a of group) {
           const q = quotes?.get(a.id)
           if (q) hits.set(a.id, q)
         }
       }
       await Promise.all([ticker(), sina(primary)])
+      if (this.closed || generation !== this.generation || (!manual && !this.scheduled)) return
       await Promise.all(due.filter(a => !hits.has(a.id)).map(async a => {
-        const q = await fetchYahooAsset(a).catch(() => null)
+        const q = await fetchYahooAsset(a, signal).catch(() => null)
         if (q) hits.set(a.id, q)
       }))
+      if (this.closed || generation !== this.generation || (!manual && !this.scheduled)) return
       const missing = due.filter(a => !hits.has(a.id))
       await Promise.all([
         sina(missing.filter(a => a.sina && !open.has(a.id))),
-        missing.some(a => a.id === 'btc') ? fetchKrakenBtcFallback().then(q => hits.set('btc', q)).catch(() => {}) : undefined
+        missing.some(a => a.id === 'btc') ? fetchKrakenBtcFallback(signal).then(q => hits.set('btc', q)).catch(() => {}) : undefined
       ])
       if (this.closed || this.generation !== generation) return
       const now = Date.now()
@@ -434,8 +491,8 @@ export class MarketService {
         if (live !== open.has(q.id) || (q !== previous.get(q.id) && q.streaming)) return q
         const hit = hits.get(q.id)
         if (!hit) return { ...q, live, streaming: false, error: '连接超时' }
-        const next = { ...hit, live, streaming: false }
-        fresh.push(next)
+        const next = checkedQuote(q, hit, live, false, now)
+        if (!next.error) fresh.push(next)
         return next
       })
       this.state.liveIds = currentIds
@@ -445,15 +502,18 @@ export class MarketService {
       this.evaluateAlerts(fresh.filter(q => q.live))
 
     } finally {
-      if (!this.closed) this.changed()
+      if (!signal.aborted) this.changed()
       await daily
-      this.state.busy = false
-      if (!this.closed) this.schedule()
+      if (!this.closed && generation === this.generation) {
+        this.state.busy = false
+        this.schedule()
+      }
     }
   }
 
   stop() {
     this.closed = true
+    this.cancelRequests()
     this.minutes.sync(false, this.state.quotes)
     clearTimeout(this.timer)
     clearInterval(this.liveTimer)

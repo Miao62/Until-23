@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useSecondClock } from './useClock'
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { ArrowRightToLine, Minus, Plus } from 'lucide-react'
 import { MINUTE, MINUTE_LIMIT, minuteStart, missingMinutes, type MinuteBar, type MinuteView } from '../shared/minuteBars'
 import { atEnd, minuteRange, zoomWindow, ZOOM_LEVELS, type MinuteWindow } from '../shared/minuteViewport'
@@ -18,16 +19,28 @@ const rounded = (n: number) => Math.round(n * 100) / 100
 
 // Batch closed candles by colour. Even a full day costs six SVG paths plus
 // the forming candle. Pointer movement only updates the crosshair and legend.
-function layout(bars: MinuteBar[], id: MarketQuote['id'], redUp: boolean, decimals: number, width: number) {
+function layout(bars: MinuteBar[], id: MarketQuote['id'], redUp: boolean, decimals: number, width: number, prior?: ReturnType<typeof paths>) {
+  let high = -Infinity, low = Infinity
+  for (const b of bars) {
+    high = Math.max(high, b.high)
+    low = Math.min(low, b.low)
+  }
+  const unit = 10 ** -decimals
+  const step = Math.max(2 * unit, Math.ceil((high - low) / (4 * unit)) * unit)
+  const mid = Math.round((high + low) / (2 * unit)) * unit
+  // Only the forming candle changes most seconds. Do not rebuild SVG
+  // paths unless geometry or a closed bar (including a backfill) changed.
+  if (prior && prior.mid === mid && prior.step === step && prior.bars.length === bars.length &&
+      prior.bars.at(-1)?.time === bars.at(-1)?.time &&
+      bars.every((b, i) => i === bars.length - 1 || b === prior.bars[i])) return prior
+  return paths(bars, id, redUp, width, mid, step)
+}
+
+function paths(bars: MinuteBar[], id: MarketQuote['id'], redUp: boolean, width: number, mid: number, step: number) {
   const count = bars.length
   const slots = Math.max(15, count) + 2
   const left = slots - count - 2
   const x = (i: number) => (left + i + .5) / slots * 100
-  const high = Math.max(...bars.map(b => b.high))
-  const low = Math.min(...bars.map(b => b.low))
-  const unit = 10 ** -decimals
-  const step = Math.max(2 * unit, Math.ceil((high - low) / (4 * unit)) * unit)
-  const mid = Math.round((high + low) / (2 * unit)) * unit
   const y = (v: number) => 50 - (v - mid) / step * 20
   const wicks = ['', '', ''], bodies = ['', '', '']
   const wick = Math.min(1200 / width, 820 / slots)
@@ -50,10 +63,10 @@ function layout(bars: MinuteBar[], id: MarketQuote['id'], redUp: boolean, decima
     wicks[c] += 'M' + cx + ' ' + rounded(y(b.high) * 2) + 'V' + rounded(y(b.low) * 2)
     bodies[c] += 'M' + cx + ' ' + rounded(Math.min(y(b.open), y(b.close)) * 2 - (h < 1.5 ? .75 : 0)) + 'v' + rounded(Math.max(1.5, h))
   }
-  return { x, y, step, mid, labels, gaps, hasGap, slots, left, wick, body, wicks, bodies }
+  return { bars, x, y, step, mid, labels, gaps, hasGap, slots, left, wick, body, wicks, bodies }
 }
 
-function MinutePlot({ bars, redUp, decimals, live, id }: {
+const MinutePlot = memo(function MinutePlot({ bars, redUp, decimals, live, id }: {
   id: MarketQuote['id']; bars: MinuteBar[]; redUp: boolean; decimals: number; live: boolean
 }) {
   const plot = useRef<HTMLDivElement>(null)
@@ -63,7 +76,11 @@ function MinutePlot({ bars, redUp, decimals, live, id }: {
   const [hover, setHover] = useState<number>()
   const {start, end, count, latest} = minuteRange(bars, view)
   const visible = useMemo(() => bars.slice(start, end), [bars, start, end])
-  const chart = useMemo(() => layout(visible, id, redUp, decimals, width), [visible, id, redUp, decimals, width])
+  const chartFor = useMemo(() => {
+    let prior: ReturnType<typeof paths> | undefined
+    return (data: MinuteBar[]) => (prior = layout(data, id, redUp, decimals, width, prior))
+  }, [id, redUp, decimals, width])
+  const chart = useMemo(() => chartFor(visible), [visible, chartFor])
   const {x,y,slots,mid,step} = chart
   const last = visible[count-1]
   const index = hover == null ? -1 : visible.findIndex(b => b.time === hover)
@@ -184,21 +201,16 @@ function MinutePlot({ bars, redUp, decimals, live, id }: {
         <span className="minute-instructions">滚轮缩放 · 拖动回看</span>}
     </div>
   </>
-}
+})
 
 export function MinuteCandles({ quote, view, redUp, retry }: {
   quote: MarketQuote; view?: MinuteView; redUp: boolean; retry: () => void
 }) {
-  const [now, setNow] = useState(Date.now)
-  useEffect(() => {
-    if (!quote.live) return
-    const timer = setInterval(() => setNow(Date.now()), 1000)
-    return () => clearInterval(timer)
-  }, [quote.live])
+  const now = useSecondClock(!!quote.live)
   const data = view?.id === quote.id ? view : undefined
   const last = data?.bars.at(-1)
   const tick = last?.tickAt
-  const live = !!(quote.live && quote.streaming && !quote.error && tick && now - tick < 15_000 && minuteStart(Math.max(now,tick)) === last?.time)
+  const live = !!(quote.live && quote.streaming && !quote.error && tick && tick <= now + 5000 && now - tick < 15_000 && minuteStart(Math.max(now,tick)) === last?.time)
   const countdown = tick ? Math.ceil((minuteStart(tick) + MINUTE - Math.max(now,tick)) / 1000) : 0
   const status = !quote.live ? '休市' : quote.error ? '报价重连中' : live ? '距收线 ' + countdown + ' 秒'
     : tick && now - tick >= 15_000 ? '报价延迟' : '等待新报价'

@@ -3,6 +3,7 @@
 .quota-page .mkt-mode-inner{white-space:nowrap}
 .quota-page.is-achievements .usage-sync-link{min-width:0}
 .ach{
+  --ach-gold:#f4c66e;
   --ach-mint:color-mix(in srgb,#55c8a8 80%,var(--text));
   --ach-blue:color-mix(in srgb,#83a0ed 84%,var(--text));
   --ach-coral:color-mix(in srgb,#ef906d 84%,var(--text));
@@ -10,7 +11,7 @@
   font-size:var(--fs-small);font-variant-numeric:tabular-nums;color:var(--text);padding-bottom:5px
 }
 :is([data-skin=day],[data-skin=morning],[data-skin=paper]) .ach{
-  --ach-mint:#167c66;--ach-blue:#466dba;--ach-coral:#ad5539
+  --ach-gold:#865500;--ach-mint:#167c66;--ach-blue:#466dba;--ach-coral:#ad5539
 }
 .ach-card,.ach-badge{border:1px solid var(--line);border-radius:var(--r-lg);background:var(--surface-1);min-width:0}
 .ach-top{display:grid;grid-template-columns:1.22fr 1fr;gap:14px}
@@ -22,7 +23,7 @@
   background:repeating-radial-gradient(ellipse 67% 160% at 115% 125%,transparent 0 11px,color-mix(in srgb,var(--accent) 18%,transparent) 11.5px 12px,transparent 12.5px 15px);
   mask-image:linear-gradient(110deg,transparent 35%,#000 120%)
 }
-.ach :is(header,footer,h2,.ach-switch,.ach-price,.ach-live,.ach-speed-main,.ach-provider,.ach-progress,.ach-badge,.ach-cost footer button){display:flex;align-items:center}
+.ach :is(header,footer,h2,.ach-switch,.ach-price,.ach-live,.ach-speed-main,.ach-provider,.ach-progress,.ach-cost footer button){display:flex;align-items:center}
 .ach header,.ach footer,.ach-speed-main{justify-content:space-between;gap:10px}
 .ach h2{font-size:var(--fs-body);font-weight:600;gap:7px;white-space:nowrap}
 .ach h2 svg{color:var(--hue,var(--accent))}
@@ -79,19 +80,31 @@
 .ach-when b{font-size:var(--fs-small);font-weight:500}
 .ach-when small.next{color:var(--accent)}
 .ach-left,.ach-dollar{font-weight:600;font-size:var(--fs-body)}
+.ach-dollar{color:var(--muted);white-space:nowrap}
+.ach-dollar[data-valued=true],.ach-formula strong{color:var(--ach-gold)}
 .ach-left small{font-weight:400}
 .ach-reset>svg{color:var(--muted);transition:transform .15s}
 .ach-reset>svg.turn{transform:rotate(180deg)}
 .ach-explain{display:flex;gap:5px 20px;align-items:center;flex-wrap:wrap;background:var(--surface-2);padding:2px 20px 13px;line-height:1.6}
 .ach-explain p{width:100%}
 .ach-explain b{color:var(--text);font-weight:500}
+.ach-basis{width:100%;display:grid;gap:6px}
+.ach-formula{display:flex;gap:3px 18px;justify-content:space-between;flex-wrap:wrap;border:1px solid var(--line);border-radius:8px;background:var(--surface-1);padding:7px 11px}
+.ach-formula strong{font-size:var(--fs-small)}
 .ach-records header{margin:0 2px 10px}
 .ach-badges{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px}
-.ach-badge{gap:12px;padding:12px 14px;position:relative;overflow:hidden;background:linear-gradient(110deg,color-mix(in srgb,var(--hue) 9%,transparent),transparent 80%),var(--surface-1)}
+.ach .ach-badge{display:grid;align-items:center;grid-template-columns:auto 1fr;gap:9px 11px;padding:12px 14px;position:relative;overflow:hidden;background:linear-gradient(110deg,color-mix(in srgb,var(--hue) 9%,transparent),transparent 80%),var(--surface-1)}
 .ach-badge>span{color:var(--hue);display:grid;place-items:center;width:40px;height:44px;flex:none;position:relative}
 .ach-badge>span::before,.ach-badge>span::after{content:"";position:absolute;inset:0;background:currentColor;clip-path:polygon(50% 0,99% 25%,99% 75%,50% 100%,1% 75%,1% 25%);opacity:.14}
 .ach-badge>span::after{inset:4px;opacity:.1}
-.ach-badge>div{display:grid;line-height:1.42;gap:1px}
+.ach-badge>div{display:grid;white-space:nowrap;line-height:1.42;gap:1px}
+.ach-badge .ach-track{grid-column:1/-1;gap:6px}
+.ach-track>i,.ach-track>i i{display:block;height:4px;border-radius:4px;background:var(--line)}
+.ach-track>i i{background:var(--hue);transition:width .28s ease}
+.ach-track small{display:flex;justify-content:space-between;align-items:center;gap:4px;white-space:nowrap}
+.ach-track b{color:var(--hue);font-weight:600}
+.ach-levels p{color:var(--muted);font-size:var(--fs-caption);line-height:1.6;margin:0 2px 10px}
+.ach-records>header{flex-wrap:wrap;row-gap:3px}
 .ach-badge strong{font-size:clamp(18px,2.35cqw,26px);letter-spacing:-.02em;font-weight:600;line-height:1.25}
 .ach-alert{color:var(--accent)}
 .ach-dialog{width:min(540px,94vw);max-height:84vh;overflow:auto;scrollbar-width:thin;margin:auto;background:var(--base);border-radius:16px;border:1px solid var(--line-strong);color:var(--text);box-shadow:var(--shadow-modal)}
@@ -109,7 +122,7 @@
   .ach-top{gap:10px;grid-template-columns:1.1fr 1fr}
   .ach-top section{padding:12px 14px}
   .ach-grid{padding-inline:14px;gap:10px}
-  .ach-badge{gap:8px;padding:10px}
+  .ach .ach-badge{gap:8px;padding:10px}
   .ach-badge>span{width:30px;height:34px}
   .ach-switch button{padding:3px 6px}
   .ach-speed-main b{font-size:14px}
@@ -134,6 +147,7 @@
   .ach-top{grid-template-columns:1fr}
   .ach-grid{grid-template-columns:1.1fr .8fr 1fr .92fr 12px}
   .ach-grid>:nth-child(5){grid-column:4}
+  .ach-badge>svg{display:none}
   .ach-grid>:nth-child(3){grid-column:1/4;grid-row:2}
   .ach-grid .ach-when{display:flex;gap:6px;flex-wrap:wrap}
   .ach-grid.ach-th>:nth-child(3){display:none}
@@ -145,7 +159,7 @@
   .ach-resets header{padding-block:10px}
   .ach-reset{min-height:47px}
   .ach-records header{margin-bottom:7px}
-  .ach-badge{padding-block:8px}
+  .ach .ach-badge{padding-block:9px;row-gap:7px}
 }
 @media(prefers-reduced-motion:reduce){
   .ach *{transition:none!important;animation:none!important}
@@ -161,7 +175,8 @@
 .ach-levels>div>span::before{content:"";height:1px;background:var(--line-strong);width:100%;position:absolute;right:50%;top:7px}
 .ach-levels>div>span:first-child::before{display:none}
 .ach-levels i{width:15px;height:15px;display:grid;place-items:center;z-index:1;border:1px solid var(--line-strong);border-radius:50%;background:var(--base)}
-.ach-levels .met i,.ach-levels>div>.met::before{color:var(--base);background:var(--ach-mint);border-color:var(--ach-mint)}
-.ach-levels .goal i{border-color:var(--accent);box-shadow:0 0 0 4px var(--tint)}
-.ach-levels .goal,.ach-dialog-body .ach-discount b{color:var(--accent)}
+.ach-levels .met i,.ach-levels>div>.met::before{color:var(--base);background:var(--hue);border-color:var(--hue)}
+.ach-levels .goal i{border-color:var(--hue);box-shadow:0 0 0 4px var(--tint)}
+.ach-levels .goal{color:var(--hue)}
+.ach-dialog-body .ach-discount b{color:var(--accent)}
 @container ach (min-width:676px) and (max-width:800px){.ach-badge>svg{display:none}}

@@ -1,4 +1,5 @@
-import { clipboard, nativeImage, ClipboardItem as ElectronClipboardItem } from 'electron'
+import { createRequire } from 'node:module'
+import { type BrowserWindow, clipboard, nativeImage, ClipboardItem as ElectronClipboardItem } from 'electron'
 import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -8,6 +9,25 @@ const MAX_ITEMS = 60
 const MAX_IMAGES = 10
 const MAX_TEXT_CHARS = 12_000
 const POLL_MS = 750
+const WM_CLIPBOARDUPDATE = 0x031d
+type Listen = (handle: Buffer, enabled: boolean) => boolean
+function subscribeClipboard(win: BrowserWindow, tools: string, changed: () => void) {
+  if (process.platform !== 'win32' || process.arch !== 'x64' || win.isDestroyed()) return
+  try {
+    const listen = createRequire(import.meta.url)(join(tools, 'clipboard-events.node')) as Listen
+    if (typeof listen !== 'function' || win.isWindowMessageHooked(WM_CLIPBOARDUPDATE)) return
+    const handle = win.getNativeWindowHandle()
+    win.hookWindowMessage(WM_CLIPBOARDUPDATE, changed)
+    try {
+      if (listen(handle, true)) return () => {
+        if (win.isDestroyed()) return
+        listen(handle, false)
+        win.unhookWindowMessage(WM_CLIPBOARDUPDATE)
+      }
+    } catch { /* fall back to polling */ }
+    win.unhookWindowMessage(WM_CLIPBOARDUPDATE)
+  } catch { /* optional on unsupported hosts */ }
+}
 
 export function classifyClipText(raw: string): ClipKind {
   const s = raw.trim()
@@ -28,6 +48,11 @@ export class ClipboardService {
   state: ClipState = { items: [], note: '', noteAt: 0 }
   private file: string
   private timer?: NodeJS.Timeout
+  private unsubscribe?: () => void
+  private pending?: NodeJS.Timeout
+  private again = false
+  private failures = 0
+  private dirty = false
   private saveTimer?: NodeJS.Timeout
   private lastSig = ''
   private recordingGeneration = 0
@@ -55,37 +80,53 @@ export class ClipboardService {
 
   private persist(immediate = false) {
     clearTimeout(this.saveTimer)
+    this.dirty = true
     const write = () => {
       this.saveTimer = undefined
       try {
         const tmp = this.file + '.tmp'
         writeFileSync(tmp, JSON.stringify(this.state), { flush: true })
         renameSync(tmp, this.file)
+        this.dirty = false
       } catch { /* ignore disk hiccup */ }
     }
     if (immediate) write()
     else this.saveTimer = setTimeout(write, 350)
   }
 
-  setRecording(enabled: boolean) {
+  setRecording(enabled: boolean, win?: BrowserWindow, toolsDir?: string) {
     if (!enabled) {
-      clearInterval(this.timer)
-      this.timer = undefined
       this.recordingGeneration++
+      clearInterval(this.timer)
+      clearTimeout(this.pending)
+      this.unsubscribe?.()
+      this.unsubscribe = undefined
+      this.timer = this.pending = undefined
+      this.again = false
+      this.failures = 0
       return
     }
-    if (this.timer || this.closed) return
+    if (this.timer || this.unsubscribe || this.closed) return
+    if (win && toolsDir) this.unsubscribe = subscribeClipboard(win, toolsDir, () => this.queue())
     void this.capture(true)
-    this.timer = setInterval(() => void this.capture(false), POLL_MS)
+    if (!this.unsubscribe) this.timer = setInterval(() => void this.capture(false), POLL_MS)
+  }
+
+  private queue(delay = 40) {
+    if (this.closed || (!this.timer && !this.unsubscribe)) return
+    if (this.polling) { this.again = true; return }
+    clearTimeout(this.pending)
+    this.pending = setTimeout(() => void this.capture(false), delay)
   }
 
   private async capture(initial: boolean) {
     if (this.closed || this.polling) return
     const generation = this.recordingGeneration
     this.polling = true
+    let failed = false
     try {
       // 1. Check plain text via Electron 45 async W3C Clipboard API
-      const raw = await clipboard.readText().catch(() => '')
+      const raw = await clipboard.readText()
       if (generation !== this.recordingGeneration || this.closed) return
       if (raw && raw.trim()) {
         const text = raw.length > MAX_TEXT_CHARS ? raw.slice(0, MAX_TEXT_CHARS) : raw
@@ -107,15 +148,19 @@ export class ClipboardService {
       }
 
       // 2. Check images via Electron 45 clipboard.read()
-      const hasPng = await clipboard.has('image/png').catch(() => false)
-      const hasJpeg = !hasPng && await clipboard.has('image/jpeg').catch(() => false)
+      const hasPng = await clipboard.has('image/png')
+      if (generation !== this.recordingGeneration || this.closed) return
+      const hasJpeg = !hasPng && await clipboard.has('image/jpeg')
+      if (generation !== this.recordingGeneration || this.closed) return
       if (hasPng || hasJpeg) {
         const mime = hasPng ? 'image/png' : 'image/jpeg'
-        const items = await clipboard.read().catch(() => [])
+        const items = await clipboard.read()
         for (const entry of items) {
+          if (generation !== this.recordingGeneration || this.closed) return
           if (!entry.types.includes(mime)) continue
           const blob = await entry.getType(mime)
           const buf = Buffer.from(await blob.arrayBuffer())
+          if (generation !== this.recordingGeneration || this.closed) return
           if (!buf.length) continue
           const img = nativeImage.createFromBuffer(buf)
           if (img.isEmpty()) continue
@@ -141,8 +186,11 @@ export class ClipboardService {
           return
         }
       }
-    } catch { /* clipboard temporarily locked by another app */ } finally {
+    } catch { failed = true } finally {
       this.polling = false
+      this.failures = failed ? this.failures + 1 : 0
+      if (this.again) { this.again = false; this.queue() }
+      else if (failed && this.unsubscribe && this.failures < 4) this.queue(this.failures * 160)
     }
   }
 
@@ -228,8 +276,7 @@ export class ClipboardService {
 
   stop() {
     this.closed = true
-    clearInterval(this.timer)
-    this.timer = undefined
-    if (this.saveTimer) this.persist(true)
+    this.setRecording(false)
+    if (this.dirty) this.persist(true)
   }
 }

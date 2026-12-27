@@ -1,3 +1,4 @@
+import { activity, marketViews, type MarketView } from '../../src/shared/activity'
 import { ProcessManager } from './processManager'
 import { app, BrowserWindow, dialog, shell } from 'electron'
 import { join, extname } from 'node:path'
@@ -47,14 +48,18 @@ export class Workbench {
   private lookup?: { key: string; result: Promise<Studio['cli']> }
   private delayedStart?: NodeJS.Timeout
   private started = false
-  private fedStarted = false
+  private suspended = false
+  private settingsOpen = false
+  private watchingUsage = false
+  private marketView: MarketView = 'global'
   private systemView: 'overview' | 'processes' | 'off' = 'off'
   private closed = false
 
   constructor(
     private window: () => BrowserWindow,
     private navigate: (tab: Tab, expand?: boolean, focus?: boolean) => void,
-    private changed: (key: keyof Studio) => void
+    private changed: (key: keyof Studio) => void,
+    private offline = false
   ) {
     const dataDir = app.getPath('userData')
     const emit = (key: keyof Studio) => () => changed(key)
@@ -90,7 +95,7 @@ export class Workbench {
       // Publish both views of the same reading in one IPC batch.
       this.changed('codexAccounts')
       this.changed('quota')
-    }, this.config().aiEnabled)
+    }, this.config().aiEnabled && !this.offline)
     const quota = new QuotaService(this.config, () => this.discovery(), () => this.changed('quota'), accounts)
     const usage = new TokenUsageService(dataDir, () => this.changed('usage'), undefined, true)
     return { accounts, quota, usage }
@@ -139,46 +144,79 @@ export class Workbench {
     this.syncSystem()
   }
 
+  private get demand() {
+    return activity({ visible: this.visible, suspended: this.suspended, mode: this.settingsOpen ? 'focus' : this.mode, tab: this.tab,
+      marketView: this.marketView, systemView: this.systemView })
+  }
+
+  get canPreviewSearch() { return this.demand.search }
+  get canReadPaperFeed() { return this.demand.studio && this.tab === 'market' && this.marketView === 'paper' }
+
   private syncSystem() {
-    const active = this.visible && this.mode === 'studio' && this.tab === 'system' && this.systemView !== 'off'
-    this.telemetry.setActive(active, this.systemView === 'overview')
-    if (!active || this.systemView !== 'processes') this.processes.stop()
+    const d = this.demand
+    this.telemetry.setActive(d.overview || d.processes, d.overview)
+    if (!d.processes) this.processes.stop()
+  }
+
+  select(tab: Tab) {
+    this.navigation++
+    this.tab = tab
+    this.marketView = 'global'
+    this.watchingUsage = false
+    this.settingsOpen = false
+    if (tab !== 'system') this.systemView = 'off'
   }
 
   syncActivity() {
-    const inStudio = this.visible && this.mode === 'studio'
-    this.market.setActive(inStudio && this.tab === 'market')
-    this.macro.setActive(inStudio && this.tab === 'market')
-    this.portfolio.setActive(inStudio && this.tab === 'market')
+    if (this.closed) return
+    const d = this.demand
+    this.market.setActive(d.live, d.summary, this.suspended)
+    this.macro.setActive(d.macro)
+    this.fed.setActive(d.fed)
+    this.portfolio.setActive(d.portfolio)
+    this.quota.setVisible(d.foreground)
+    this.usage.watch(this.config().aiEnabled && d.quota && this.watchingUsage)
     this.syncSystem()
-    if (inStudio && this.tab === 'search') this.search.ensureReady()
-    if (inStudio && this.tab === 'market' && !this.fedStarted) {
-      this.fedStarted = true
-      this.fed.start()
-    }
-    if (!inStudio || !this.config().aiEnabled) return
-    if (this.tab === 'room' && !this.cli.agy && !this.cli.codex) void this.discovery()
-    if (this.tab === 'quota') {
-      if (!this.usage.state.busy && Date.now() - this.usage.state.updatedAt > 60_000) void this.usage.refresh()
-      if (!this.quota.state.busy && !this.codexAccounts.state.busy &&
-          (!this.quota.state.next || Date.now() - this.codexAccounts.state.updatedAt > 90_000)) void this.quota.refresh()
+    if (d.search) this.search.ensureReady()
+    else this.search.suspend()
+    if (!this.config().aiEnabled) return
+    if (d.quota && !this.quota.state.next && !this.quota.state.busy) void this.quota.refresh()
+    if (d.room && !this.cli.agy && !this.cli.codex) void this.discovery()
+    if (d.quota && !this.quota.state.busy && !this.codexAccounts.state.busy && Date.now() - this.codexAccounts.state.updatedAt > 90_000) {
+      void this.codexAccounts.refresh(false)
     }
   }
 
   setVisible(visible: boolean) {
+    const restore = visible && !this.visible
     this.visible = visible
     this.syncActivity()
+    // A tray launch may never have run the initial foreground pass.
+    if (restore && this.started && this.demand.summary && !this.market.state.updatedAt) this.market.recover()
+  }
+
+  setSuspended(value: boolean) {
+    if (this.closed || this.suspended === value) return
+    this.suspended = value
+    this.syncActivity()
+  }
+
+  resume() {
+    if (this.closed) return
+    this.setSuspended(false)
+    this.market.recover()
+    if (this.config().aiEnabled && this.demand.foreground && !this.quota.state.busy) void this.quota.refresh()
   }
 
   start() {
     if (this.started || this.closed) return
     this.started = true
-    this.clip.setRecording(this.config().clipboardHistory)
+    this.clip.setRecording(this.config().clipboardHistory, this.window(), this.toolsDir)
     this.delayedStart = setTimeout(() => {
       if (this.closed) return
-      if (!this.market.state.updatedAt) void this.market.refresh(false)
-      if (this.config().aiEnabled && !this.quota.state.next) void this.quota.refresh()
-      if (this.portfolio.state.holdings.length) void this.portfolio.refresh()
+      this.syncActivity()
+      if (this.demand.summary || this.market.hasAlerts) this.market.recover()
+      if (this.config().aiEnabled && this.demand.foreground && !this.quota.state.next && !this.quota.state.busy) void this.quota.refresh()
     }, 900)
   }
 
@@ -188,6 +226,19 @@ export class Workbench {
       case 'tab':
         if (!Object.hasOwn(tabs, c.tab) || !tabEnabled(c.tab, this.config().aiEnabled)) throw Error('未知页面')
         this.navigate(c.tab, c.expand === true, c.focus === true)
+        break
+      case 'watchUsage':
+        if (!this.config().aiEnabled || this.tab !== 'quota' || c.navigation !== this.navigation) break
+        this.watchingUsage = c.enabled === true
+        this.usage.watch(this.demand.quota && this.watchingUsage)
+        break
+      case 'settingsOpen':
+        this.settingsOpen = c.opened === true
+        this.syncActivity()
+        break
+      case 'marketView':
+        if (c.navigation !== this.navigation || this.tab !== 'market' || !marketViews.includes(c.view) || this.marketView === c.view) break
+        this.marketView = c.view
         this.syncActivity()
         break
       case 'config': {
@@ -195,7 +246,7 @@ export class Workbench {
         this.prefs.patch(c.patch)
         this.changed('config')
         const next = this.config()
-        if (old.clipboardHistory !== next.clipboardHistory) this.clip.setRecording(next.clipboardHistory)
+        if (old.clipboardHistory !== next.clipboardHistory) this.clip.setRecording(next.clipboardHistory, this.window(), this.toolsDir)
         if (old.aiEnabled !== next.aiEnabled) {
           this.lookup = undefined
           this.cli = { agy: '', codex: '' }
@@ -218,7 +269,10 @@ export class Workbench {
           else void this.quota.refresh()
           if (!old.aiEnabled) void this.usage.refresh()
         } else if (next.aiEnabled && old.interval !== next.interval) this.quota.schedule()
-        if ('everything' in c.patch || 'everythingEnabled' in c.patch) this.search.ensureReady()
+        if ('everything' in c.patch || 'everythingEnabled' in c.patch) {
+          if (this.demand.search) this.search.ensureReady()
+          else this.search.suspend()
+        }
         break
       }
       case 'refresh':
@@ -231,7 +285,7 @@ export class Workbench {
       case 'codexAccountRemove': this.codexAccounts.removeAccount(c.id); break
       case 'codexAutoRestart': this.codexAccounts.setAutoRestart(c.enabled); break
       case 'usagePulse':
-        if (this.config().aiEnabled && this.visible && this.tab === 'quota' && this.mode === 'studio') await this.usage.pulse()
+        if (this.demand.quota) await this.usage.pulse()
         break
       case 'usageRefresh': await this.usage.refresh(); break
       case 'marketRefresh': await this.market.refresh(); break
@@ -258,7 +312,11 @@ export class Workbench {
       case 'clipClear': this.clip.clearUnpinned(); break
       case 'clipNote': this.clip.setNote(c.text); break
       case 'searchStartEverything': this.search.startEverything(); break
+      case 'releasePaletteSearch':
+        if (!this.demand.search) this.search.suspend()
+        break
       case 'searchQuery':
+        if (!this.demand.foreground || (!this.demand.search && c.fromPalette !== true)) break
         this.search.query(c.query, {
           filter: c.filter,
           sort: c.sort,

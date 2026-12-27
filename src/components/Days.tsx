@@ -1,8 +1,8 @@
-import { useState } from 'react'
+import { memo, useState } from 'react'
 import { Activity } from 'lucide-react'
 import type { Data } from '../shared/model'
 import { clock, recentKeys } from '../shared/time'
-export function Days({ dayKey, days }: { dayKey: string; days: Data['days'] }) {
+export const Days = memo(function Days({ dayKey, days }: { dayKey: string; days: Data['days'] }) {
   const [hover, setHover] = useState<string | null>(null)
   const keys = recentKeys(dayKey)
   const describe = (key: string) => {
@@ -23,4 +23,4 @@ export function Days({ dayKey, days }: { dayKey: string; days: Data['days'] }) {
     <div className="history-axis"><span>{keys[0].slice(5).replace('-', '.')}</span><span>今天</span></div>
     {hover && <div className="day-tip" role="tooltip">{hover.slice(5).replace('-', '.')}　{describe(hover)}</div>}
   </section>
-}
+})

@@ -26,32 +26,7 @@ const brandAvatarUris: Record<string, string> = Object.fromEntries(
 let savedRoomDraft = ''
 let savedUsageSource: TokenSourceFilter = 'all'
 
-export function useSecondClock() {
-  const [now, setNow] = useState(Date.now)
-  useEffect(() => {
-    let timer: ReturnType<typeof setTimeout>
-    const sync = () => {
-      clearTimeout(timer)
-      const current = Date.now()
-      setNow(current)
-      timer = setTimeout(sync, 1005 - (current % 1000))
-    }
-    sync()
-    window.addEventListener('focus', sync)
-    document.addEventListener('visibilitychange', sync)
-    return () => {
-      clearTimeout(timer)
-      window.removeEventListener('focus', sync)
-      document.removeEventListener('visibilitychange', sync)
-    }
-  }, [])
-  return now
-}
-
-export function RefreshCountdown({ next }: { next: number }) {
-  const now = useSecondClock()
-  return `每 30 秒刷新 · ${Math.max(0, Math.ceil((next - now) / 1000))}s`
-}
+import { useSecondClock } from './useClock'
 
 export const ink = (m: Member) => ({ '--brand-ink': m.color } as CSSProperties)
 
@@ -67,9 +42,10 @@ function prefersReducedMotion(): boolean {
   return typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
 }
 
-export const QuotaPage = memo(function QuotaPage({ studio: s, send }: { studio: Studio; send: Dispatch }) {
-  const now = useSecondClock()
+export const QuotaPage = memo(function QuotaPage({ studio: s, send }: { studio: Pick<Studio, 'quota' | 'config' | 'navigation' | 'codexAccounts' | 'usage'>; send: Dispatch }) {
   const [subMode, setSubModeState] = useState<'live' | 'usage' | 'achievements'>('live')
+  const clock = useSecondClock(subMode === 'live')
+  const now = clock || Date.now()
   const [usageSource, setUsageSourceState] = useState<TokenSourceFilter>(savedUsageSource)
   const [sourceRollTick, setSourceRollTick] = useState(0)
   const openingEnabled = s.config.openingAnimations !== false
@@ -105,21 +81,11 @@ export const QuotaPage = memo(function QuotaPage({ studio: s, send }: { studio: 
     if(pageRef.current)pageRef.current.scrollTop=0
     if (next === 'usage' && !s.usage.busy && Date.now() - s.usage.updatedAt > 60_000) void send({ type: 'usageRefresh' })
   }
-  useEffect(()=>{
-    if(subMode!=='achievements')return
-    let active=true, timer:number|undefined
-    const pulse=()=>{
-      if(!active || document.hidden)return
-      void send({type:'usagePulse'})
-    }
-    const reset=()=>{
-      window.clearInterval(timer)
-      if(!document.hidden){pulse();timer=window.setInterval(pulse,2500)}
-    }
-    reset()
-    document.addEventListener('visibilitychange',reset)
-    return ()=>{active=false;window.clearInterval(timer);document.removeEventListener('visibilitychange',reset)}
-  },[subMode,send])
+  useEffect(() => {
+    if (subMode !== 'achievements') return
+    void send({ type: 'watchUsage', enabled: true, navigation: s.navigation })
+    return () => { void send({ type: 'watchUsage', enabled: false, navigation: s.navigation }) }
+  }, [subMode, send, s.navigation])
 
   const setUsageSource = (next: TokenSourceFilter) => {
     if (next === usageSource) return
@@ -213,7 +179,7 @@ export const QuotaPage = memo(function QuotaPage({ studio: s, send }: { studio: 
     </div>
 
     {subMode === 'achievements' ? (
-      <TokenAchievements usage={u} quota={q} accounts={ca} source={usageSource} now={now} brands={brandAvatarUris} />
+      <TokenAchievements usage={u} quota={q} accounts={ca} source={usageSource} brands={brandAvatarUris} />
     ) : subMode === 'usage' ? (
       <TokenUsageView usage={u} source={usageSource} sourceRollTick={sourceRollTick} />
     ) : (
@@ -360,7 +326,7 @@ const ChatLine = memo(function ChatLine({ msg, copy }: { msg: Message; copy: (v:
   </motion.article>
 })
 
-export const RoomPage = memo(function RoomPage({ studio: s, send, copy }: { studio: Studio; send: Dispatch; copy: (s: string) => void }) {
+export const RoomPage = memo(function RoomPage({ studio: s, send, copy }: { studio: Pick<Studio, 'room' | 'cli'>; send: Dispatch; copy: (s: string) => void }) {
   const r = s.room, input = useRef<HTMLTextAreaElement>(null), flow = useRef<HTMLDivElement>(null), stick = useRef(true)
   const [draft, setDraftState] = useState(savedRoomDraft)
   const [format, setFormat] = useState<'pdf' | 'md' | 'txt'>('pdf')

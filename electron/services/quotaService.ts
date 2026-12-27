@@ -9,6 +9,7 @@ export class QuotaService {
   private pending?: Promise<void>
   private next = 0
   private stopSignal = new AbortController()
+  private visible = true
   private timer?: NodeJS.Timeout
 
   constructor(
@@ -22,12 +23,22 @@ export class QuotaService {
     return { rows: [...this.agy, this.codex.reading], busy: !!this.pending, next: this.next }
   }
 
+  setVisible(value: boolean) {
+    if (value === this.visible || this.stopSignal.signal.aborted) return
+    this.visible = value
+    clearTimeout(this.timer)
+    if (!value || this.pending) return
+    const delay = this.next - Date.now()
+    if (delay <= 0 || delay > this.config().interval * 60_000) void this.refresh()
+    else this.timer = setTimeout(() => void this.refresh(), delay)
+  }
+
   schedule() {
     clearTimeout(this.timer)
     if (!this.config().aiEnabled || this.stopSignal.signal.aborted) return
     const delay = this.config().interval * 60_000
     this.next = Date.now() + delay
-    this.timer = setTimeout(() => void this.refresh(), delay)
+    if (this.visible) this.timer = setTimeout(() => void this.refresh(), delay)
     this.changed()
   }
 

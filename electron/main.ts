@@ -1,3 +1,8 @@
+import { centeredTop, fitDips, restoreRect, sameArea } from './windowBounds'
+import { checkDirectory, offlineCheck } from './offlineCheck'
+import { dueFocus, idleFocus, updateFocus, type FocusCommand } from '../src/shared/focus'
+import { ProjectService } from './services/projectService'
+import type { ProjectCommand, Span } from '../src/shared/projects'
 import { attachDrive } from './services/driveIpc'
 import { Transfer } from './services/transfer'
 import { pipeClient } from './services/pipeClient'
@@ -21,13 +26,17 @@ import { applyAction } from '../src/shared/state'
 import { dayKey, pendingReminder, timing } from '../src/shared/time'
 import { LocalStore } from './storage'
 import { loginEnabled, setLogin } from './login'
-import { selectUpdate, type Change } from '../src/shared/updates'
+import { UpdateEncoder, type Change } from '../src/shared/updates'
 
-const WINDOWS_APP_ID = app.isPackaged ? 'studio.until23.community' : 'studio.until23.community.dev'
+const checkDir = checkDirectory()
+const WINDOWS_APP_ID = checkDir ? 'studio.until23.community.check' : app.isPackaged ? 'studio.until23.community' : 'studio.until23.community.dev'
 if (process.platform === 'win32') app.setAppUserModelId(WINDOWS_APP_ID)
 
 const FULL = { width: 440, height: 600 }, MINI = { width: 226, height: 56 }, STUDIO = { width: 1203, height: 733 }
 let win: BrowserWindow, tray: Tray, store: LocalStore
+let projects: ProjectService
+let focusTimer = idleFocus()
+let focusRetry = 0
 let transfer: Transfer
 const weather = new WeatherService(async (url, signal) => {
   const response = await net.fetch(url, { signal, credentials: 'omit', cache: 'no-store', redirect: 'error' })
@@ -39,19 +48,59 @@ let mini = false
 let bench: Workbench, prior: Mode = 'studio', quitting = false
 let saveTimer: NodeJS.Timeout | undefined, publishTimer: NodeJS.Timeout | undefined
 let morphing = false
+// Transparent, frameless windows can receive enter-full-screen on Windows
+// while Chromium continues to return false from isFullScreen(). Use native
+// lifecycle events, including during focus loss, to track the actual mode.
+let nativeFullscreen = false
+let fullTransition = false
+let nativeMaximized = false
+let beforeFullscreen: { bounds: Electron.Rectangle; maximized: boolean } | undefined
+const isMaximized = () => nativeMaximized || win.isMaximized()
+const isFullscreen = () => nativeFullscreen || win.isFullScreen()
+function setFullscreen(value: boolean) {
+  fullTransition = true
+  try {
+    if (value) beforeFullscreen = { bounds: win.getBounds(), maximized: isMaximized() }
+    win.setFullScreen(value)
+    if (!value && process.platform === 'win32' && beforeFullscreen && !isFullscreen()) {
+      const { bounds, maximized } = beforeFullscreen
+      beforeFullscreen = undefined
+      if (maximized) {
+        if (!sameArea(win.getBounds(), screen.getDisplayMatching(bounds).workArea)) win.maximize()
+        nativeMaximized = true
+      } else if (!sameArea(win.getBounds(), bounds, 0)) {
+        place(onScreen(bounds), bench.mode)
+      }
+      broadcast(true)
+    }
+  } finally { fullTransition = false }
+}
 let lastTooltip = ''
+let saveWarning = ''
+let wakeRetry = 0
+function reportStorageIssue(message: string) {
+  if (message === saveWarning) return
+  saveWarning = message
+  broadcast()
+}
+function persistBounds() {
+  try { bench.prefs.write() }
+  catch { reportStorageIssue('窗口位置保存失败，原设置已保留。') }
+}
 let dragOrigin: { cursor: Electron.Point; bounds: Electron.Rectangle } | undefined
 const resources = (name: string) => join(app.isPackaged ? join(process.resourcesPath, 'icons') : join(app.getAppPath(), 'build'), name)
 let revision = 0
 const dirty = new Set<Change>()
+const encoder = new UpdateEncoder()
 const snapshot = (): Snapshot => ({
-  revision, version: app.getVersion(),
+  storageWarning: saveWarning || store.warning || bench.prefs.warning || undefined,
+  revision, version: app.getVersion(), focusTimer,
   studio: bench.state,
   data: store.data,
   mini,
   platform: process.platform,
-  maximized: !!win && !win.isDestroyed() && win.isMaximized(),
-  fullscreen: !!win && !win.isDestroyed() && win.isFullScreen()
+  maximized: !!win && !win.isDestroyed() && isMaximized(),
+  fullscreen: !!win && !win.isDestroyed() && isFullscreen()
 })
 
 function publish() {
@@ -59,7 +108,7 @@ function publish() {
   if (quitting || !win || win.isDestroyed() || !dirty.size) return
   if (win.isMinimized() || !win.isVisible()) return
   revision++
-  const update = selectUpdate(snapshot(), dirty)
+  const update = encoder.encode(snapshot(), dirty)
   dirty.clear()
   win.webContents.send('until:update', update)
 }
@@ -77,9 +126,15 @@ function broadcast(immediate = false, key: Change = 'window') {
 
 function wake(now = Date.now()) {
   const key = dayKey(now)
-  if (store.data.days[key]) return
-  store.save({ ...store.data, days: { ...store.data.days, [key]: { wake: now, goals: [] } } })
-  broadcast(false, 'data')
+  if (store.data.days[key] || (now < wakeRetry && wakeRetry - now <= 15_000)) return
+  try {
+    store.save({ ...store.data, days: { ...store.data.days, [key]: { wake: now, goals: [] } } })
+    wakeRetry = 0
+    broadcast(false, 'data')
+  } catch {
+    wakeRetry = now + 15_000
+    reportStorageIssue(store.warning || '今日记录暂时无法写入，稍后将重试。')
+  }
 }
 
 function onScreen(bounds: Electron.Rectangle) {
@@ -92,10 +147,54 @@ function onScreen(bounds: Electron.Rectangle) {
 }
 
 function remember() {
-  if (!bench || !win || win.isDestroyed() || morphing || win.isMinimized() || win.isMaximized() || win.isFullScreen()) return
-  bench.prefs.bounds[bench.mode] = win.getBounds()
+  if (!bench || !win || win.isDestroyed() || morphing || fullTransition || win.isMinimized() || win.isMaximized() || isFullscreen()) return
+  const bounds = win.getBounds()
+  if (process.platform === 'win32' && !mini) {
+    // move/resize can arrive before maximize/enter-full-screen.
+    const display = screen.getDisplayMatching(bounds)
+    if (sameArea(bounds, display.workArea) || sameArea(bounds, display.bounds)) return
+    if (nativeMaximized) {
+      // Dragging a frameless window away can omit the unmaximize event.
+      nativeMaximized = false
+      broadcast()
+    }
+  }
+  bench.prefs.bounds[bench.mode] = bounds
   clearTimeout(saveTimer)
-  saveTimer = setTimeout(() => bench.prefs.write(), 350)
+  saveTimer = setTimeout(persistBounds, 350)
+}
+
+function place(bounds: Electron.Rectangle, mode: Mode) {
+  const fractional = process.platform === 'win32' && mode !== 'mini' &&
+    !Number.isInteger(screen.getDisplayMatching(bounds).scaleFactor)
+  const min = mode === 'studio' ? { width: 780, height: 520 } : { width: 360, height: 480 }
+  const target = fractional
+    ? fitDips(bounds, min, rect => screen.screenToDipRect(win, screen.dipToScreenRect(win, rect)))
+    : bounds
+  win.setBounds(target, false)
+}
+
+function toggleMaximize() {
+  const wasMorphing = morphing
+  if (!isMaximized()) remember()
+  morphing = true
+  try {
+    if (!isMaximized()) { win.maximize(); return }
+    // Fractional DPI can make unmaximize() a no-op. F11 can also replace
+    // Electron's normal bounds with the work area even at integer scales.
+    // Only intervene on Windows when the window still covers the work area.
+    const area = screen.getDisplayMatching(win.getBounds()).workArea
+    win.unmaximize()
+    if (process.platform === 'win32' && sameArea(win.getBounds(), area)) {
+      const dest = restoreRect(bench.prefs.bounds[bench.mode], area, bench.mode === 'studio' ? STUDIO : FULL)
+      nativeMaximized = false
+      place(onScreen(dest), bench.mode)
+      broadcast(true)
+    }
+  } finally {
+    morphing = wasMorphing
+    if (!morphing) remember()
+  }
 }
 
 function anchoredBounds(fromMode: Mode, toMode: Mode, before: Electron.Rectangle): Electron.Rectangle {
@@ -139,7 +238,7 @@ function anchoredBounds(fromMode: Mode, toMode: Mode, before: Electron.Rectangle
   // to the right like a precision drawer, and folds cleanly back into the clock card.
   return onScreen({
     x: before.x,
-    y: before.y + Math.round((before.height - height) / 2),
+    y: centeredTop(before.y, before.height, height),
     width,
     height
   })
@@ -147,14 +246,15 @@ function anchoredBounds(fromMode: Mode, toMode: Mode, before: Electron.Rectangle
 
 function changeMode(mode: Mode) {
   if (mode === bench.mode) {
+    bench.syncActivity()
     broadcast(true)
     return
   }
   clearTimeout(saveTimer)
   const fromMode = bench.mode
-  const expanded = win.isMaximized() || win.isFullScreen()
+  const expanded = isMaximized() || isFullscreen()
   const before = win.getBounds()
-  if (!expanded) bench.prefs.bounds[fromMode] = before
+  if (!expanded) remember()
 
   if (mode === 'mini') prior = fromMode
   mini = mode === 'mini'
@@ -175,8 +275,11 @@ function changeMode(mode: Mode) {
   morphing = true
   try {
     if (mode === 'mini') {
-      if (win.isFullScreen()) win.setFullScreen(false)
-      if (win.isMaximized()) win.unmaximize()
+      if (isFullscreen()) setFullscreen(false)
+      if (isMaximized()) {
+        win.unmaximize()
+        nativeMaximized = false
+      }
     }
     win.setResizable(true)
     win.setMaximizable(true)
@@ -184,7 +287,7 @@ function changeMode(mode: Mode) {
     win.setMinimumSize(1, 1)
     win.setMaximumSize(0, 0)
     win.setAlwaysOnTop(mini || store.data.settings.pinned)
-    win.setBounds(dest, false)
+    place(dest, mode)
     if (mode === 'studio') {
       win.setMinimumSize(780, 520)
     } else if (mode === 'focus') {
@@ -208,8 +311,7 @@ function setMini(value: boolean) { changeMode(value ? 'mini' : mini ? prior : be
 
 function navigate(tab: Tab, expand = false, forceFocus = false) {
   if (!tabEnabled(tab, bench.prefs.config.aiEnabled)) return
-  bench.navigation++
-  bench.tab = tab
+  bench.select(tab)
   const nextMode: Mode = forceFocus
     ? 'focus'
     : expand
@@ -232,10 +334,34 @@ function reveal(full = false) {
   win.focus()
 }
 
+function finishDueFocus(now: number) {
+  const session = dueFocus(focusTimer, now)
+  if (!session || (now < focusRetry && focusRetry - now < 10000)) return
+  const journal = store.data
+  let text = '心流专注 ' + session.minutes + ' 分钟完成，已记入' + (dayKey(now) === session.key ? '今日时间带' : session.key)
+  try {
+    const next = applyAction(journal, session, now, randomUUID)
+    if (journal !== next) store.save(next)
+  } catch {
+    focusRetry = now + 5000
+    focusTimer = { ...focusTimer, completion: { at: now, text: '专注记录保存失败，正在重试' } }
+    broadcast(true, 'focusTimer')
+    return
+  }
+  try { projects.recorded(session, journal) }
+  catch { text = '专注已保存，项目关联写入失败，请手动归类' }
+  focusRetry = 0
+  focusTimer = { ...idleFocus(focusTimer.totalSec, focusTimer.label), completion: { at: now, text } }
+  dirty.add('data')
+  broadcast(true, 'focusTimer')
+}
+
+let delivered = ''
 function tick() {
   if (!win || win.isDestroyed()) return
   const now = Date.now()
   const key = dayKey(now)
+  finishDueFocus(now)
   if (win.isVisible()) wake(now)
   const { settings, days, reminders } = store.data
   const t = timing(now, settings, days[key])
@@ -246,19 +372,52 @@ function tick() {
   }
   if (!Notification.isSupported()) return
   const due = pendingReminder(now, store.data)
-  if (!due) return
+  if (!due || delivered === due.id) return
   const body = due.minutes === 0 ? '夜深了，今天就到这里吧。' : due.minutes === 30
     ? '还剩半小时，可以慢慢收尾了。' : '还剩两小时，留一点时间给自己。'
   const note = new Notification({ title: 'Until 23 · 今日余额', body, silent: true, icon: resources('icon.png') })
   note.on('click', () => reveal(true))
-  note.show()
-  store.save({ ...store.data, reminders: { ...reminders, [due.key]: [...(reminders[due.key] ?? []), due.id] } })
+  try {
+    note.show()
+    delivered = due.id
+    store.save({ ...store.data, reminders: { ...reminders, [due.key]: [...(reminders[due.key] ?? []), due.id] } })
+    broadcast(false, 'data')
+  } catch { reportStorageIssue('提醒或提醒记录暂不可用，已保留原日记。') }
 }
 
 function attachIpc(updateTray: () => void) {
   const trusted = (event: Electron.IpcMainEvent | Electron.IpcMainInvokeEvent) =>
     event.sender === win.webContents && event.senderFrame === win.webContents.mainFrame
   const check = (e: Electron.IpcMainInvokeEvent) => { if (!trusted(e)) throw Error('无效的窗口。') }
+  projects = new ProjectService(app.getPath('userData'), () => store.data, async () => {
+    const selected = await dialog.showOpenDialog(win, {
+      title: '关联本地项目文件夹', properties: ['openDirectory'], buttonLabel: '关联项目'
+    })
+    return selected.canceled ? undefined : selected.filePaths[0]
+  }, undefined, () => bench.prefs.config.aiEnabled && !checkDir)
+  ipcMain.handle('until:focus', (e, command: FocusCommand) => {
+    check(e)
+    const now = Date.now()
+    const due = dueFocus(focusTimer, now)
+    if (due) {
+      finishDueFocus(now)
+      if (dueFocus(focusTimer, now)) throw Error('请稍候，正在保存上一段专注')
+      if (command.type === 'toggle' || command.type === 'pause') return
+    }
+    const next = updateFocus(focusTimer, command, now, projects.list().active)
+    if (next === focusTimer) return
+    focusTimer = next
+    broadcast(true, 'focusTimer')
+  })
+  ipcMain.handle('until:project', (e, command: ProjectCommand) => {
+    check(e)
+    return projects.command(command)
+  })
+  ipcMain.handle('until:trajectory', (e, day: string, span: Span, force?: boolean) => {
+    check(e)
+    return projects.report(day, span, force === true)
+  })
+  app.once('before-quit', () => projects.stop())
   const paper = new PaperService(app.getPath('userData'), async (url, cancel, referer) => {
     const headers: Record<string, string> = { 'User-Agent': 'Mozilla/5.0' }
     if (referer) headers.Referer = referer
@@ -273,13 +432,19 @@ function attachIpc(updateTray: () => void) {
   }
   ipcMain.handle('until:paper-read', e => { checkPaper(e); return paper.read() })
   ipcMain.handle('until:paper-save', (e, book: PaperAccount) => { checkPaper(e); return paper.save(book) })
-  ipcMain.handle('until:paper-tick', e => { checkPaper(e); return paper.tick() })
-  ipcMain.handle('until:paper-history', e => { checkPaper(e); return paper.history() })
+  const checkFeed = (e: Electron.IpcMainInvokeEvent) => {
+    checkPaper(e)
+    if (!bench.canReadPaperFeed) throw Error('模拟盘已暂停')
+  }
+  ipcMain.handle('until:paper-tick', e => { checkFeed(e); return paper.tick() })
+  ipcMain.handle('until:paper-history', e => { checkFeed(e); return paper.history() })
   ipcMain.on('until:paper-stop', e => { if (trusted(e)) paper.stop() })
   win.on('hide', () => paper.stop())
   win.on('minimize', () => paper.stop())
   win.webContents.on('render-process-gone', () => paper.stop())
-  app.once('before-quit', () => paper.stop())
+  const stopPaper = () => paper.stop()
+  powerMonitor.on('suspend', stopPaper)
+  app.once('before-quit', () => { powerMonitor.off('suspend', stopPaper); paper.stop() })
   stopDrive = attachDrive(win, e => {
     check(e)
     if (bench.tab !== 'drive' || mini || quitting) throw Error('请在云盘页操作')
@@ -324,7 +489,10 @@ function attachIpc(updateTray: () => void) {
     check(e)
     await bench.command(c)
     if (c.type === 'config' && c.patch.weatherEnabled === false) weather.stop()
-    if (c.type === 'config' && 'aiEnabled' in c.patch) updateTray()
+    if (c.type === 'config' && 'aiEnabled' in c.patch) {
+      projects.resetUsage()
+      updateTray()
+    }
   })
   ipcMain.handle('until:weather', (e, force: boolean) => {
     check(e)
@@ -335,11 +503,13 @@ function attachIpc(updateTray: () => void) {
     check(e)
     return shell.openExternal('https://open-meteo.com/en/docs/air-quality-api')
   })
-  ipcMain.handle('until:read', e => { check(e); return snapshot() })
+  ipcMain.handle('until:read', e => { check(e); encoder.reset(); return snapshot() })
   ipcMain.handle('until:act', (e, action: Action) => {
     check(e)
-    const previous = store.data.settings
+    const journal = store.data
+    const previous = journal.settings
     const next = applyAction(store.data, action, Date.now(), randomUUID)
+    if (next === journal) return
     const loginChanged = previous.autoStart !== next.settings.autoStart
     if (loginChanged) {
       setLogin(next.settings.autoStart)
@@ -347,30 +517,36 @@ function attachIpc(updateTray: () => void) {
       if (next.settings.autoStart === previous.autoStart) throw Error('系统未更改此登录项，请检查系统登录项设置。')
     }
     try { store.save(next) } catch (err) { if (loginChanged) setLogin(previous.autoStart); throw err }
-    win.setAlwaysOnTop(mini || next.settings.pinned)
-    if (process.platform !== 'linux') win.setOpacity(next.settings.opacity)
+    if (next.settings.pinned !== previous.pinned) win.setAlwaysOnTop(mini || next.settings.pinned)
+    if (process.platform !== 'linux' && next.settings.opacity !== previous.opacity) win.setOpacity(next.settings.opacity)
     broadcast(true, 'data')
     tick()
+    try { projects.recorded(action, journal) }
+    catch { throw Error('记录已保存，项目关联写入失败。请在项目轨迹中手动归类。') }
   })
   ipcMain.handle('until:mini', (e, value: boolean) => { check(e); setMini(value === true) })
   ipcMain.handle('until:minimize', e => { check(e); win.minimize() })
   ipcMain.handle('until:maximize', e => {
     check(e)
     if (mini) setMini(false)
-    if (win.isFullScreen()) {
-      win.setFullScreen(false)
+    if (isFullscreen()) {
+      setFullscreen(false)
       return
     }
-    if (win.isMaximized()) win.unmaximize()
-    else win.maximize()
+    toggleMaximize()
   })
   ipcMain.handle('until:fullscreen', e => {
     check(e)
     if (mini) setMini(false)
-    win.setFullScreen(!win.isFullScreen())
+    setFullscreen(!isFullscreen())
   })
   ipcMain.handle('until:close', e => { check(e); win.close() })
-  ipcMain.handle('until:preview', (e, target: string) => { check(e); return previewLocalFile(target) })
+  ipcMain.handle('until:preview', (e, target: string) => {
+    check(e)
+    if (!bench.canPreviewSearch || !bench.search.state.items.some(item => item.path === target))
+      throw Error('请在快搜结果中选择文件')
+    return previewLocalFile(target)
+  })
   const checkSystem = (e: Electron.IpcMainInvokeEvent) => {
     check(e)
     if (bench.tab !== 'system' || mini || quitting) throw Error('请在性能页管理进程')
@@ -421,8 +597,8 @@ function attachIpc(updateTray: () => void) {
 
 async function start() {
   store = new LocalStore(app.getPath('userData'))
-  store.data.settings.autoStart = loginEnabled()
-  bench = new Workbench(() => win, navigate, key => broadcast(false, key))
+  if (!checkDir) store.data.settings.autoStart = loginEnabled()
+  bench = new Workbench(() => win, navigate, key => broadcast(false, key), !!checkDir)
   wake()
   const winIcon = process.platform === 'win32' ? resources('icon.ico') : resources('icon.png')
   const initStudio = bench.prefs.bounds.studio
@@ -432,9 +608,10 @@ async function start() {
       width: Math.max(780, bench.prefs.bounds.studio.width),
       height: Math.max(520, bench.prefs.bounds.studio.height)
     })
-    : STUDIO
+    : undefined
   win = new BrowserWindow({
-    ...initStudio,
+    ...(initStudio ?? STUDIO),
+    ...(checkDir && { skipTaskbar: true, focusable: false }),
     minWidth: 780, minHeight: 520,
     title: 'Until 23', frame: false, transparent: true, show: false,
     backgroundColor: '#00000000', resizable: true, maximizable: true, fullscreenable: true,
@@ -443,6 +620,9 @@ async function start() {
     webPreferences: { preload: join(__dirname, '../preload/index.js'), sandbox: true, contextIsolation: true, nodeIntegration: false }
   })
   if (process.platform === 'win32') {
+    if (initStudio && !Number.isInteger(screen.getDisplayMatching(initStudio).scaleFactor)) {
+      place(initStudio, 'studio')
+    }
     win.setIcon(winIcon)
     if (app.isPackaged) {
       win.setAppDetails({
@@ -466,26 +646,55 @@ async function start() {
       }
     })
   })
+  if (checkDir) {
+    try { await offlineCheck(win, checkDir, snapshot, join(__dirname, '../renderer/index.html'), winIcon) }
+    finally { bench.close() }
+    app.quit()
+    return
+  }
   win.once('ready-to-show', () => {
     win.show()
     bench.start()
   })
   win.on('move', remember); win.on('resize', remember)
-  win.on('maximize', () => broadcast(true))
-  win.on('unmaximize', () => broadcast(true))
-  win.on('enter-full-screen', () => broadcast(true))
-  win.on('leave-full-screen', () => broadcast(true))
+  win.on('maximize', () => { nativeMaximized = true; broadcast(true) })
+  win.on('unmaximize', () => { nativeMaximized = false; broadcast(true) })
+  win.on('enter-full-screen', () => { nativeFullscreen = true; broadcast(true) })
+  win.on('leave-full-screen', () => { nativeFullscreen = false; broadcast(true) })
   win.on('close', event => {
     transfer?.stop()
     if (!quitting && bench.prefs.config.tray) { event.preventDefault(); win.hide() }
     else if (!quitting) app.quit()
   })
-  win.webContents.on('render-process-gone', () => { transfer?.stop(); bench.setSystemView('off') })
+  let recovery: NodeJS.Timeout | undefined, lastRecovery = 0
+  win.webContents.on('render-process-gone', (_event, details) => {
+    transfer?.stop()
+    weather.stop()
+    projects?.cancelRead()
+    bench.setSystemView('off')
+    bench.setVisible(false)
+    if (quitting || details.reason === 'clean-exit' || recovery || Date.now() - lastRecovery < 60_000) return
+    // Resume from one complete snapshot. Never spin on repeated renderer failures.
+    lastRecovery = Date.now()
+    recovery = setTimeout(() => {
+      recovery = undefined
+      if (quitting || win.isDestroyed() || win.webContents.isDestroyed()) return
+      win.webContents.reload()
+    }, 400)
+  })
+  win.webContents.on('did-finish-load', () => {
+    if (quitting) return
+    if (lastRecovery || bench.navigation > 0) {
+      bench.select(bench.tab)
+      bench.setVisible(win.isVisible() && !win.isMinimized())
+      broadcast(true)
+    }
+  })
   const resumeView = () => { wake(); bench.setVisible(true); broadcast(true) }
   win.on('show', resumeView)
   win.on('restore', resumeView)
-  win.on('hide', () => { weather.stop(); bench.setVisible(false) })
-  win.on('minimize', () => { weather.stop(); bench.setVisible(false) })
+  win.on('hide', () => { weather.stop(); projects?.cancelRead(); bench.setVisible(false) })
+  win.on('minimize', () => { weather.stop(); projects?.cancelRead(); bench.setVisible(false) })
   app.once('before-quit', () => weather.stop())
   const icon = process.platform === 'darwin' ? nativeImage.createFromPath(resources('trayTemplate.png'))
     : process.platform === 'win32' ? resources('icon.ico') : nativeImage.createFromPath(resources('icon.png')).resize({ width: 24 })
@@ -514,9 +723,27 @@ async function start() {
   } catch { /* ignore shortcut conflict */ }
   tick()
   const timer = setInterval(tick, 1000)
-  powerMonitor.on('resume', () => { tick(); broadcast(true); if (bench.prefs.config.aiEnabled) void bench.quota.refresh() })
-  app.on('before-quit', () => { if (quitting) return; stopDrive?.(); transfer?.stop(); quitting = true; remember(); clearTimeout(saveTimer); clearTimeout(publishTimer); bench.prefs.write(); bench.close() })
-  app.on('will-quit', () => { globalShortcut.unregisterAll(); clearInterval(timer); tray.destroy() })
+  const suspend = () => { weather.stop(); bench.setSuspended(true) }
+  const resume = () => {
+    tick()
+    bench.resume()
+    broadcast(true)
+  }
+  powerMonitor.on('suspend', suspend)
+  powerMonitor.on('resume', resume)
+  app.on('before-quit', () => {
+    if (quitting) return
+    quitting = true
+    clearTimeout(recovery)
+    stopDrive?.()
+    transfer?.stop()
+    remember()
+    clearTimeout(saveTimer)
+    clearTimeout(publishTimer)
+    persistBounds()
+    bench.close()
+  })
+  app.on('will-quit', () => { powerMonitor.off('resume', resume); powerMonitor.off('suspend', suspend); globalShortcut.unregisterAll(); clearInterval(timer); tray.destroy() })
   const devUrl = process.env.ELECTRON_RENDERER_URL
   if (!app.isPackaged && devUrl) await win.loadURL(devUrl)
   else await win.loadFile(join(__dirname, '../renderer/index.html'))
@@ -527,5 +754,5 @@ else {
   app.on('second-instance', () => reveal(true))
   app.on('activate', () => reveal(true))
   app.on('window-all-closed', () => app.quit())
-  app.whenReady().then(start).catch(err => { console.error(err); app.quit() })
+  app.whenReady().then(start).catch(err => { console.error(err); if (checkDir) app.exit(2); else app.quit() })
 }

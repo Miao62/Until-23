@@ -1,7 +1,7 @@
 {
   "name": "until-23-community",
   "productName": "Until 23 Community",
-  "version": "5.8.7",
+  "version": "6.0.0",
   "description": "Until 23 · 天穹工作台",
   "author": "Until 23",
   "license": "MIT",
@@ -78,6 +78,7 @@
           "everything-ipc.exe",
           "sys-telemetry.exe",
           "process-manager.exe",
+          "clipboard-events.node",
           "rclone.exe"
         ]
       }

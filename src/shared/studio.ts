@@ -117,6 +117,7 @@ export interface HoldingQuote {
   changePct?: number
   source?: 'yahoo' | 'sina' | 'kraken'
   at?: number
+  tickAt?: number
   error?: string
   daily?: import('./dailyBars').DailyBar[]
   // Daily closing history (up to 1 year) for the simulated NAV and its benchmark.
@@ -140,6 +141,8 @@ export interface PortfolioState {
   baseCurrency: PortfolioCurrency
   hideMoney: boolean
   fx: { usdCny: number; hkdCny: number; usdHkd: number }
+  fxAsOf?: number
+  storageWarning?: string
   busy: boolean
   updatedAt: number
   lastImportNote?: string
@@ -354,6 +357,9 @@ export interface Studio {
 }
 
 export type Command =
+  | { type: 'watchUsage'; enabled: boolean; navigation: number }
+  | { type: 'settingsOpen'; opened: boolean }
+  | { type: 'marketView'; view: import('./activity').MarketView; navigation: number }
   | { type: 'readCpuTemperature' }
   | { type: 'tab'; tab: Tab; expand?: boolean; focus?: boolean }
   | { type: 'config'; patch: Partial<Config> }
@@ -363,7 +369,8 @@ export type Command =
   | { type: 'send'; text: string }
   | { type: 'export'; format: 'pdf' | 'md' | 'txt' }
   | { type: 'open'; target: 'export' | 'folder' }
-  | { type: 'searchQuery'; query: string; filter?: SearchFilter; sort?: SearchSort; matchCase?: boolean; regex?: boolean; matchPath?: boolean }
+  | { type: 'releasePaletteSearch' }
+  | { type: 'searchQuery'; fromPalette?: boolean; query: string; filter?: SearchFilter; sort?: SearchSort; matchCase?: boolean; regex?: boolean; matchPath?: boolean }
   | { type: 'searchOpen'; path: string; reveal?: boolean }
   | { type: 'clipCopy' | 'clipPin' | 'clipRemove'; id: string }
   | { type: 'clipNote'; text: string }
@@ -422,15 +429,16 @@ export function parseYahooChart(asset: MarketAssetDef, raw: unknown): MarketQuot
   const times: number[] = []
   for (let i = 0; i < closes.length; i++) {
     const c = closes[i]
-    if (typeof c === 'number' && Number.isFinite(c)) {
+    if (typeof c === 'number' && c > 0 && Number.isFinite(c)) {
       points.push(c)
       times.push((timestamps[i] ?? 0) * 1000)
     }
   }
   const priceRaw = Number(meta.regularMarketPrice)
-  const price = Number.isFinite(priceRaw) ? priceRaw : points[points.length - 1]
+  const fromMeta = Number.isFinite(priceRaw) && priceRaw > 0
+  const price = fromMeta ? priceRaw : points[points.length - 1]
   const prevRaw = Number(meta.chartPreviousClose ?? meta.previousClose)
-  const prevClose = Number.isFinite(prevRaw) ? prevRaw : points[0]
+  const prevClose = Number.isFinite(prevRaw) && prevRaw > 0 ? prevRaw : points[0]
   const highRaw = Number(meta.regularMarketDayHigh)
   const lowRaw = Number(meta.regularMarketDayLow)
   const openRaw = Number(quoteSeries?.open?.find(v => typeof v === 'number' && Number.isFinite(v)))
@@ -472,6 +480,7 @@ export function parseYahooChart(asset: MarketAssetDef, raw: unknown): MarketQuot
     marketState: typeof meta.marketState === 'string' ? meta.marketState : undefined,
     points: sampledPoints,
     times: sampledTimes,
+    tickAt: fromMeta && Number(meta.regularMarketTime) > 0 ? Number(meta.regularMarketTime) * 1000 : undefined,
     at: Date.now()
   }
 }
@@ -506,7 +515,7 @@ export function parseSinaLines(text: string, prevMap: Map<string, MarketQuote>):
     const change = price - prevClose
     const changePct = prevClose ? (change / prevClose) * 100 : 0
     const prev = prevMap.get(asset.id)
-    const { points, times } = appendLiveSparkPoint(prev, price, [prevClose, open, low, high, price], now)
+    const { points, times } = appendLiveSparkPoint(prev, price, [], now)
     out.set(asset.id, {
       id: asset.id, symbol: asset.symbol, name: asset.name, sub: asset.sub, group: asset.group,
       tag: asset.tag, decimals: asset.decimals, price, prevClose, open, high, low, change, changePct,
@@ -525,12 +534,13 @@ export function parseKrakenBtc(asset: MarketAssetDef, raw: unknown): MarketQuote
   let high = -Infinity, low = Infinity
   for (const r of slice) {
     const c = Number(r[4]), h = Number(r[2]), l = Number(r[3])
-    if (Number.isFinite(c)) {
+    if (Number.isFinite(c) && c > 0 && Number.isFinite(Number(r[0]))) {
       points.push(c); times.push(Number(r[0]) * 1000)
       if (Number.isFinite(h) && h > high) high = h
       if (Number.isFinite(l) && l < low) low = l
     }
   }
+  if (!points.length) throw Error('Kraken 无有效报价')
   const price = points[points.length - 1], prevClose = points[0], open = Number(slice[0][1]) || prevClose
   const change = price - prevClose, changePct = prevClose ? (change / prevClose) * 100 : 0
   let sampledPoints = points, sampledTimes = times

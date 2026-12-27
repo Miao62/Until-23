@@ -1,4 +1,4 @@
-import { open, readdir, readFile, stat } from 'node:fs/promises'
+import { open, opendir, readFile, lstat } from 'node:fs/promises'
 import { basename, extname } from 'node:path'
 import type { FilePreview } from '../../src/shared/studio'
 
@@ -26,15 +26,25 @@ const MAX_TEXT_BYTES = 14 * 1024
 export async function previewLocalFile(targetPath: string): Promise<FilePreview> {
   const name = basename(targetPath)
   try {
-    const st = await stat(targetPath)
+    // Search results are previewed automatically. Never follow a shortcut
+    // or silently open a known credentials file as the first matched row.
+    if (/^(?:\.env(?:\..*)?|\.netrc|\.npmrc|\.git-credentials|id_(?:rsa|ecdsa|ed25519|dsa)|auth\.json|credentials(?:\.json)?|client_secret.*\.json|.*\.(?:key|p12|pfx|pem))$/i.test(name) ||
+        /(?:^|[\\/])(?:\.ssh|\.aws|\.gnupg)(?:[\\/]|$)/i.test(targetPath))
+      return { path: targetPath, name, kind: 'binary', size: 0, modified: 0, error: '此文件可能包含凭据，已停用自动预览' }
+    const st = await lstat(targetPath)
+    if (!st.isDirectory() && !st.isFile())
+      return { path: targetPath, name, kind: 'binary', size: 0, modified: 0, error: '不自动预览链接或特殊文件' }
     const modified = Math.round(st.mtimeMs)
     if (st.isDirectory()) {
-      const entries = await readdir(targetPath, { withFileTypes: true })
-      const children = entries
-        .slice(0, 24)
-        .map(e => ({ name: e.name, isFolder: e.isDirectory() }))
-        .sort((a, b) => Number(b.isFolder) - Number(a.isFolder) || a.name.localeCompare(b.name, 'zh-CN'))
-      return { path: targetPath, name, kind: 'folder', size: entries.length, modified, children }
+      const dir = await opendir(targetPath, { bufferSize: 64 })
+      const children: { name: string; isFolder: boolean }[] = []
+      let size = 0
+      for await (const entry of dir) {
+        if (children.length < 24) children.push({ name: entry.name, isFolder: entry.isDirectory() })
+        if (++size > 2048) break
+      }
+      children.sort((a, b) => Number(b.isFolder) - Number(a.isFolder) || a.name.localeCompare(b.name, 'zh-CN'))
+      return { path: targetPath, name, kind: 'folder', size: Math.min(size, 2048), truncated: size > 2048, modified, children }
     }
 
     const ext = extname(name).toLowerCase()

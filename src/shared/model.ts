@@ -36,10 +36,13 @@ export type Action =
   | { type: 'add'; key: string; text: string }
   | { type: 'toggle' | 'remove'; key: string; id: string }
   | { type: 'finish'; key: string }
-  | { type: 'session'; key: string; start: number; end: number; minutes: number; label?: string }
+  | { type: 'session'; key: string; start: number; end: number; minutes: number; label?: string; projectId?: string }
 import type { Studio, Command, FilePreview, PortInfo, AgentPlanResult } from "./studio"
-export interface Snapshot { revision: number; version: string; studio: Studio; data: Data; mini: boolean; platform: string; maximized?: boolean; fullscreen?: boolean }
+export interface Snapshot { storageWarning?: string; focusTimer?: import('./focus').FocusTimerState; revision: number; version: string; studio: Studio; data: Data; mini: boolean; platform: string; maximized?: boolean; fullscreen?: boolean }
 export interface Desktop {
+  focus(command: import('./focus').FocusCommand): Promise<void>
+  project(action: import('./projects').ProjectCommand): Promise<import('./projects').ProjectRoster>
+  trajectory(day: string, span: import('./projects').Span, force?: boolean): Promise<import('./projects').ProjectReport>
   paperRead(): Promise<import('./paperAccount').PaperAccount | null>
   paperSave(book: import('./paperAccount').PaperAccount): Promise<import('./paperAccount').PaperAccount>
   paperTick(): Promise<import('./paperAccount').Tape>

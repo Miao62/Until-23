@@ -64,7 +64,7 @@ function PreciseDigits({ endMs }: { endMs: number }) {
   const whole = useRef<HTMLSpanElement>(null)
   const fraction = useRef<HTMLSpanElement>(null)
   useEffect(() => {
-    let raf = 0, previousSecond = NaN
+    let raf = 0, previousSecond = NaN, previousFraction = -1
     const draw = () => {
       const ms = Date.now() - endMs
       const second = Math.trunc(ms / 1000)
@@ -72,13 +72,17 @@ function PreciseDigits({ endMs }: { endMs: number }) {
         whole.current.textContent = (ms >= 0 ? '+' : '') + duration(Math.abs(ms))
         previousSecond = second
       }
-      if (fraction.current) fraction.current.textContent = '.' + String(Math.floor(Math.abs(ms) % 1000 / 10)).padStart(2, '0')
+      const fractionValue = Math.floor(Math.abs(ms) % 1000 / 10)
+      if (fractionValue !== previousFraction && fraction.current) {
+        fraction.current.textContent = '.' + String(fractionValue).padStart(2, '0')
+        previousFraction = fractionValue
+      }
       raf = requestAnimationFrame(draw)
     }
     const unwatch = watchMotion(state => {
       cancelAnimationFrame(raf)
       if (state === 'live') draw()
-    })
+    }, whole.current)
     return () => { unwatch(); cancelAnimationFrame(raf) }
   }, [endMs])
   return <span className="digits-precise" aria-hidden="true"><span ref={whole} /><span ref={fraction} className="digits-cs" /></span>
@@ -124,6 +128,57 @@ function RollingDigits({
 }
 
 let savedShowCs = false
+
+const Complication = memo(function Complication({ focus }: { focus: boolean }) {
+  return (
+    <g className="dial-complication">
+      <circle cx={dial.cx} cy={dial.cy} r={dial.orbit} className="dial-orbit-outer" />
+      {[0, 90, 180, 270].map(deg => {
+        const pt = dialPoint(deg, dial.orbit)
+        return (
+          <path
+            key={deg}
+            d={`M ${pt.x} ${pt.y - 2.1} L ${pt.x + 2.1} ${pt.y} L ${pt.x} ${pt.y + 2.1} L ${pt.x - 2.1} ${pt.y} Z`}
+            className="dial-cardinal"
+          />
+        )
+      })}
+      <circle cx={dial.cx} cy={dial.cy} r={dial.minuteR} className="dial-minute-track" />
+      {minuteTicks.map(({ a, b, cardinal }, i) => (
+        <line
+          key={i}
+          x1={a.x}
+          y1={a.y}
+          x2={b.x}
+          y2={b.y}
+          className={cardinal ? 'dial-min-tick major' : 'dial-min-tick'}
+        />
+      ))}
+      {focus && (
+        <circle cx={dial.cx} cy={dial.cy} r={dial.focusR} className="dial-focus-track" />
+      )}
+    </g>
+  )
+})
+
+const DialTicks = memo(function DialTicks({ activeTick, lastLit }: { activeTick: number; lastLit: number }) {
+  return <>{ticks.map(({ a, b, hi, major }, i) => {
+    const isCurrent = i === activeTick
+    const lit = i <= lastLit
+    return (
+      <line
+        key={i}
+        x1={isCurrent ? hi.x : a.x}
+        y1={isCurrent ? hi.y : a.y}
+        x2={b.x}
+        y2={b.y}
+        className={isCurrent ? 'dial-tick-cur' : undefined}
+        stroke={isCurrent ? 'var(--accent)' : lit ? 'var(--tick-lit)' : 'var(--tick)'}
+        strokeWidth={isCurrent ? 1.85 : major ? 1.5 : 1}
+      />
+    )
+})}</>
+})
 
 export const Dial = memo(function Dial({
   t,
@@ -214,53 +269,8 @@ export const Dial = memo(function Dial({
         </radialGradient>
       </defs>
 
-      {/* Outer 60s orbit + 4 cardinal astrolabe diamond pips & inner 60m complication track */}
-      {hero && (
-        <g className="dial-complication">
-          <circle cx={dial.cx} cy={dial.cy} r={dial.orbit} className="dial-orbit-outer" />
-          {[0, 90, 180, 270].map(deg => {
-            const pt = dialPoint(deg, dial.orbit)
-            return (
-              <path
-                key={deg}
-                d={`M ${pt.x} ${pt.y - 2.1} L ${pt.x + 2.1} ${pt.y} L ${pt.x} ${pt.y + 2.1} L ${pt.x - 2.1} ${pt.y} Z`}
-                className="dial-cardinal"
-              />
-            )
-          })}
-          <circle cx={dial.cx} cy={dial.cy} r={dial.minuteR} className="dial-minute-track" />
-          {minuteTicks.map(({ a, b, cardinal }, i) => (
-            <line
-              key={i}
-              x1={a.x}
-              y1={a.y}
-              x2={b.x}
-              y2={b.y}
-              className={cardinal ? 'dial-min-tick major' : 'dial-min-tick'}
-            />
-          ))}
-          {focusProgress !== undefined && focusProgress > 0 && (
-            <circle cx={dial.cx} cy={dial.cy} r={dial.focusR} className="dial-focus-track" />
-          )}
-        </g>
-      )}
-
-      {ticks.map(({ a, b, hi, major }, i) => {
-        const isCurrent = i === activeTick
-        const lit = i / 82 <= shownElapsed
-        return (
-          <line
-            key={i}
-            x1={isCurrent ? hi.x : a.x}
-            y1={isCurrent ? hi.y : a.y}
-            x2={b.x}
-            y2={b.y}
-            className={isCurrent ? 'dial-tick-cur' : undefined}
-            stroke={isCurrent ? 'var(--accent)' : lit ? 'var(--tick-lit)' : 'var(--tick)'}
-            strokeWidth={isCurrent ? 1.85 : major ? 1.5 : 1}
-          />
-        )
-      })}
+      {hero && <Complication focus={focusProgress !== undefined && focusProgress > 0} />}
+      <DialTicks activeTick={activeTick} lastLit={Math.floor(shownElapsed * 82)} />
       <path d={path} fill="none" stroke="var(--track)" strokeWidth="4.3" />
       <path
         d={progress}

@@ -7,23 +7,34 @@ import { coversSixMonths, recentDailyBars, tencentDaily, yahooDaily, type DailyB
 import type { Holding, HoldingQuote, PortfolioCurrency, PortfolioState } from '../../src/shared/studio'
 
 const REFRESH_ACTIVE_MS = 45_000
-const REFRESH_IDLE_MS = 180_000
 
-async function fetchWithTimeout(url: string, headers: Record<string, string>, ms = 7500): Promise<Response> {
-  const controller = new AbortController()
-  const timer = setTimeout(() => controller.abort(), ms)
-  try {
-    return await net.fetch(url, { signal: controller.signal, headers })
-  } finally {
-    clearTimeout(timer)
+function fetchWithTimeout(signal: AbortSignal, url: string, headers: Record<string, string>, ms = 7500) {
+  signal.throwIfAborted()
+  return net.fetch(url, { signal: AbortSignal.any([signal, AbortSignal.timeout(ms)]), headers, cache: 'no-store' })
+}
+
+// Bound the work for large, imported portfolios. Cancellation also prevents
+// queued symbols from starting when the user leaves the page.
+async function mapAssets<T, R>(items: T[], signal: AbortSignal, read: (item: T) => Promise<R>): Promise<R[]> {
+  const results: R[] = []
+  let cursor = 0
+  async function run() {
+    while (!signal.aborted && cursor < items.length) {
+      const i = cursor++
+      results[i] = await read(items[i])
+    }
   }
+  await Promise.all(Array.from({ length: Math.min(6, items.length) }, run))
+  return results
 }
 
 interface YahooChartResp {
   chart?: {
     result?: Array<{
       meta?: {
+        symbol?: string
         regularMarketPrice?: number
+        regularMarketTime?: number
         chartPreviousClose?: number
         previousClose?: number
         shortName?: string
@@ -35,8 +46,9 @@ interface YahooChartResp {
   }
 }
 
-async function fetchYahooDaily(yahooSymbol: string): Promise<{
+async function fetchYahooDaily(signal: AbortSignal, yahooSymbol: string): Promise<{
   price?: number
+  tickAt?: number
   prevClose?: number
   name?: string
   closes: number[]
@@ -44,34 +56,39 @@ async function fetchYahooDaily(yahooSymbol: string): Promise<{
   daily: DailyBar[]
 }> {
   const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(yahooSymbol)}?interval=1d&range=1y`
-  const res = await fetchWithTimeout(url, { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36' }, 7000)
+  const res = await fetchWithTimeout(signal, url, { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36' }, 7000)
   if (!res.ok) throw Error('HTTP ' + res.status)
   const json = (await res.json()) as YahooChartResp
   const r = json.chart?.result?.[0]
   if (!r?.meta) throw Error('无行情数据')
+  if (r.meta.symbol && r.meta.symbol.toUpperCase() !== yahooSymbol.toUpperCase()) throw Error('行情代码不匹配')
   const rawTs = Array.isArray(r.timestamp) ? r.timestamp : []
   const rawCl = Array.isArray(r.indicators?.quote?.[0]?.close) ? r.indicators!.quote![0].close! : []
   const closes: number[] = []
   const times: number[] = []
   const len = Math.min(rawTs.length, rawCl.length)
+  const latestAllowed = Date.now() + 5000
   for (let i = 0; i < len; i++) {
     const c = rawCl[i]
     const ts = rawTs[i]
-    if (typeof c === 'number' && Number.isFinite(c) && c > 0 && typeof ts === 'number') {
+    if (typeof c === 'number' && Number.isFinite(c) && c > 0 && c < 1e12 && Number.isSafeInteger(ts) &&
+        ts * 1000 <= latestAllowed && ts * 1000 > (times.at(-1) ?? 0)) {
       closes.push(c)
       times.push(ts * 1000)
     }
   }
-  const price = typeof r.meta.regularMarketPrice === 'number' && Number.isFinite(r.meta.regularMarketPrice)
-    ? r.meta.regularMarketPrice
-    : closes[closes.length - 1]
+  const regular = r.meta.regularMarketPrice
+  const tickAt = regular && r.meta.regularMarketTime ? r.meta.regularMarketTime * 1000 : undefined
+  if ((tickAt != null && (!Number.isSafeInteger(tickAt) || tickAt < 1e12 || tickAt > Date.now() + 5000)) ||
+      (regular != null && (!(regular > 0) || regular > 1e12))) throw Error('行情时间或价格异常')
+  const price = regular ?? closes.at(-1)
   // For daily change, prefer second-to-last close when available, else meta.previousClose / chartPreviousClose
   const prevClose = closes.length >= 2
     ? closes[closes.length - 2]
     : (r.meta.previousClose ?? r.meta.chartPreviousClose ?? price)
   return {
-    price,
-    prevClose,
+    price, tickAt,
+    prevClose: prevClose && prevClose > 0 && Number.isFinite(prevClose) ? prevClose : undefined,
     name: r.meta.shortName || r.meta.longName,
     daily: yahooDaily(json),
     closes,
@@ -79,7 +96,7 @@ async function fetchYahooDaily(yahooSymbol: string): Promise<{
   }
 }
 
-async function fetchSinaQuotes(holdings: Holding[], prevQuotes: Record<string, HoldingQuote>): Promise<Record<string, HoldingQuote>> {
+async function fetchSinaQuotes(signal: AbortSignal, holdings: Holding[], prevQuotes: Record<string, HoldingQuote>): Promise<Record<string, HoldingQuote>> {
   const mapCode = new Map<string, Holding>()
   for (const h of holdings) {
     try {
@@ -89,7 +106,7 @@ async function fetchSinaQuotes(holdings: Holding[], prevQuotes: Record<string, H
   }
   if (!mapCode.size) return {}
   const list = Array.from(mapCode.keys()).join(',')
-  const res = await fetchWithTimeout(
+  const res = await fetchWithTimeout(signal,
     `https://hq.sinajs.cn/list=${list}`,
     { 'User-Agent': 'Mozilla/5.0', Referer: 'https://finance.sina.com.cn/' },
     6500
@@ -127,7 +144,7 @@ async function fetchSinaQuotes(holdings: Holding[], prevQuotes: Record<string, H
       price = Number(f[3])
     }
 
-    if (Number.isFinite(price) && price > 0) {
+    if (Number.isFinite(price) && price > 0 && price < 1e12) {
       const pc = Number.isFinite(prevClose) && prevClose > 0 ? prevClose : price
       const prev = prevQuotes[h.symbol]
       out[h.symbol] = {
@@ -139,7 +156,8 @@ async function fetchSinaQuotes(holdings: Holding[], prevQuotes: Record<string, H
         change: price - pc,
         changePct: pc > 0 ? ((price - pc) / pc) * 100 : 0,
         source: 'sina',
-        at: now,
+        // An envelope without exchange time is a reference price only.
+        at: now, tickAt: undefined,
         error: undefined
       }
     }
@@ -163,6 +181,7 @@ export class PortfolioService {
   private timer?: NodeJS.Timeout
   private active = false
   private closed = false
+  private job?: AbortController
 
   constructor(dir: string, private changed: () => void) {
     this.file = join(dir, 'portfolio.json')
@@ -173,7 +192,10 @@ export class PortfolioService {
     if (!existsSync(this.file)) return
     try {
       const parsed = JSON.parse(readFileSync(this.file, 'utf8'))
-      if (Array.isArray(parsed?.holdings)) this.state.holdings = parsed.holdings.slice(0, 80)
+      if (!Array.isArray(parsed?.holdings) || parsed.holdings.length > 80 ||
+          parsed.holdings.some((h: Holding) => !h || typeof h.symbol !== 'string' || !h.symbol ||
+            !Number.isFinite(h.shares) || !Number.isFinite(h.cost))) throw Error('持仓数据异常')
+      this.state.holdings = parsed.holdings
       if (parsed?.quotes && typeof parsed.quotes === 'object') this.state.quotes = parsed.quotes
       if (parsed?.benchmark?.closes?.length) this.state.benchmark = parsed.benchmark
       if (typeof parsed?.fundName === 'string' && parsed.fundName.trim()) this.state.fundName = parsed.fundName.trim().slice(0, 40)
@@ -182,10 +204,14 @@ export class PortfolioService {
       if (typeof parsed?.hideMoney === 'boolean') this.state.hideMoney = parsed.hideMoney
       if (parsed?.fx?.usdCny > 0) this.state.fx = { ...this.state.fx, ...parsed.fx }
       if (typeof parsed?.updatedAt === 'number') this.state.updatedAt = parsed.updatedAt
-    } catch { /* ignore corrupt file */ }
+    } catch {
+      this.state.storageWarning = '无法安全读取原持仓，已保留原件并暂停写入。'
+      this.state.lastImportNote = this.state.storageWarning
+    }
   }
 
   private save(state: PortfolioState) {
+    if (this.state.storageWarning) throw Error(this.state.storageWarning)
     const tmp = this.file + '.tmp'
     const { holdings, quotes, benchmark, fundName, cashUsd, baseCurrency, hideMoney, fx, updatedAt } = state
     const payload = { holdings, quotes, benchmark, fundName, cashUsd, baseCurrency, hideMoney, fx, updatedAt }
@@ -194,6 +220,7 @@ export class PortfolioService {
   }
 
   private commit(next: PortfolioState) {
+    if (this.state.storageWarning) throw Error(this.state.storageWarning)
     try { this.save(next) }
     catch { throw Error('持仓保存失败，未应用本次改动。请检查可用磁盘空间和目录权限。') }
     this.state = next
@@ -211,16 +238,17 @@ export class PortfolioService {
   setActive(active: boolean) {
     if (this.active === active) return
     this.active = active
+    if (!active) this.job?.abort()
     this.schedule()
-    if (active && this.state.holdings.length > 0 && (!this.state.updatedAt || Date.now() - this.state.updatedAt > 30_000)) {
+    if (active && this.state.holdings.length > 0 && (!this.state.updatedAt || Date.now() < this.state.updatedAt || Date.now() - this.state.updatedAt > 30_000)) {
       void this.refresh()
     }
   }
 
   private schedule() {
     clearTimeout(this.timer)
-    if (this.closed || !this.state.holdings.length) return
-    const ms = this.active ? REFRESH_ACTIVE_MS : REFRESH_IDLE_MS
+    if (this.closed || !this.active || !this.state.holdings.length) return
+    const ms = REFRESH_ACTIVE_MS
     this.timer = setTimeout(() => void this.refresh(), ms)
   }
 
@@ -352,6 +380,7 @@ export class PortfolioService {
     this.state.busy = true
     this.changed()
 
+    const { signal } = this.job = new AbortController()
     const requested = this.state.holdings
     try {
       const uniqueHoldings = requested.map(h => ({ ...h }))
@@ -362,23 +391,25 @@ export class PortfolioService {
 
       // 1. Fetch 1Y daily history + current price for each holding AND ^GSPC benchmark + FX in parallel
       const [assetResults, benchRes, fxUsdCny, fxHkdCny] = await Promise.all([
-        Promise.all(uniqueHoldings.map(async h => {
+        mapAssets(uniqueHoldings, signal, async h => {
           try {
             const norm = normalizeTicker(h.symbol)
-            const data = await fetchYahooDaily(norm.yahoo)
+            const data = await fetchYahooDaily(signal, norm.yahoo)
             return { ok: true as const, holding: h, data }
           } catch (err) {
             return { ok: false as const, holding: h, err: err instanceof Error ? err.message : '连接超时' }
           }
-        })),
-        fetchYahooDaily('^GSPC').catch(() => null),
-        fetchYahooDaily('CNY=X').catch(() => null),
-        fetchYahooDaily('HKDCNY=X').catch(() => null)
+        }),
+        fetchYahooDaily(signal, '^GSPC').catch(() => null),
+        fetchYahooDaily(signal, 'CNY=X').catch(() => null),
+        fetchYahooDaily(signal, 'HKDCNY=X').catch(() => null)
       ])
 
-      if (this.closed || requested !== this.state.holdings) return
+      if (this.closed || signal.aborted || requested !== this.state.holdings) return
       for (const r of assetResults) {
         if (r.ok && r.data.price !== undefined && Number.isFinite(r.data.price) && r.data.price > 0) {
+          const previous = nextQuotes[r.holding.symbol]?.tickAt
+          if (previous && previous <= now + 5000 && r.data.tickAt && r.data.tickAt < previous) continue
           received.add(r.holding.symbol)
           const pc = r.data.prevClose ?? r.data.price
           nextQuotes[r.holding.symbol] = {
@@ -389,7 +420,7 @@ export class PortfolioService {
             change: r.data.price - pc,
             changePct: pc > 0 ? ((r.data.price - pc) / pc) * 100 : 0,
             source: 'yahoo',
-            at: now,
+            at: now, tickAt: r.data.tickAt,
             daily: r.data.daily,
             closes: r.data.closes,
             times: r.data.times
@@ -406,7 +437,7 @@ export class PortfolioService {
       // 2. Fallback to Sina Finance direct China connection for any missed tickers
       if (missed.length) {
         try {
-          const sinaMap = await fetchSinaQuotes(missed, nextQuotes)
+          const sinaMap = await fetchSinaQuotes(signal, missed, nextQuotes)
           for (const [sym, q] of Object.entries(sinaMap)) {
             nextQuotes[sym] = q
             received.add(sym)
@@ -414,8 +445,8 @@ export class PortfolioService {
         } catch { /* keep cached quote */ }
       }
 
-      if (this.closed || requested !== this.state.holdings) return
-      await Promise.all(uniqueHoldings.map(async h => {
+      if (this.closed || signal.aborted || requested !== this.state.holdings) return
+      await mapAssets(uniqueHoldings, signal, async h => {
         const quote = nextQuotes[h.symbol]
         if (!quote) return
         const previous = this.state.quotes[h.symbol]?.daily ?? []
@@ -423,7 +454,7 @@ export class PortfolioService {
         if ((h.market === 'CN' || h.market === 'HK') && !coversSixMonths(bars, false)) {
           const symbol = normalizeTicker(h.symbol).sina.replace(/^rt_/, '')
           try {
-            const res = await fetchWithTimeout('https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param=' + symbol + ',day,,,190,qfq', { 'User-Agent': 'Mozilla/5.0' })
+            const res = await fetchWithTimeout(signal, 'https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param=' + symbol + ',day,,,190,qfq', { 'User-Agent': 'Mozilla/5.0' })
             if (res.ok) {
               const other = tencentDaily(await res.json(), symbol)
               if (other.length > bars.length) bars = other
@@ -432,9 +463,9 @@ export class PortfolioService {
         }
         const fresh = bars.length && (!previous.length || bars[bars.length - 1].day >= previous[previous.length - 1].day)
         nextQuotes[h.symbol] = { ...quote, daily: fresh ? recentDailyBars([...previous, ...bars]) : previous }
-      }))
+      })
 
-      if (!this.closed && requested === this.state.holdings) {
+      if (!this.closed && !signal.aborted && requested === this.state.holdings) {
         for (const h of uniqueHoldings) {
           const q = nextQuotes[h.symbol]
           if (q && !received.has(h.symbol)) nextQuotes[h.symbol] = { ...q, error: '上次报价' }
@@ -445,11 +476,15 @@ export class PortfolioService {
         if (benchRes?.closes?.length) {
           this.state.benchmark = { symbol: '^GSPC', name: '标普 500', closes: benchRes.closes, times: benchRes.times }
         }
+        // Keep freshness separately from persisted FX fallback values.
+        this.state.fxAsOf = undefined
         if (fxUsdCny?.price && fxUsdCny.price > 5 && fxUsdCny.price < 12) {
           this.state.fx.usdCny = Number(fxUsdCny.price.toFixed(4))
         }
         if (fxHkdCny?.price && fxHkdCny.price > 0.5 && fxHkdCny.price < 2) {
           this.state.fx.hkdCny = Number(fxHkdCny.price.toFixed(4))
+          if (fxUsdCny?.price && fxUsdCny.price > 5 && fxUsdCny.price < 12 && fxUsdCny.tickAt && fxHkdCny.tickAt)
+            this.state.fxAsOf = Math.min(fxUsdCny.tickAt, fxHkdCny.tickAt)
         }
         this.state.fx.usdHkd = Number((this.state.fx.usdCny / this.state.fx.hkdCny).toFixed(4))
         if (received.size === uniqueHoldings.length) this.state.updatedAt = now
@@ -458,8 +493,9 @@ export class PortfolioService {
       }
     } finally {
       this.state.busy = false
+      this.job = undefined
       if (!this.closed) {
-        if (requested !== this.state.holdings && this.state.holdings.length) void this.refresh()
+        if (this.active && (signal.aborted || requested !== this.state.holdings) && this.state.holdings.length) void this.refresh()
         else this.schedule()
         this.changed()
       }
@@ -468,6 +504,7 @@ export class PortfolioService {
 
   stop() {
     this.closed = true
+    this.job?.abort()
     clearTimeout(this.timer)
   }
 }

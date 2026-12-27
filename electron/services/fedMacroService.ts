@@ -18,14 +18,14 @@ import {
 
 const REFRESH_MS = 10 * 60_000 // Macro/Fed updates every 10 minutes (or on manual refresh)
 
-async function fetchText(url: string, opts?: { method?: string; body?: string; headers?: Record<string, string>; ms?: number }): Promise<string> {
+async function fetchText(url: string, opts?: { method?: string; body?: string; headers?: Record<string, string>; ms?: number; signal?: AbortSignal }): Promise<string> {
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), opts?.ms ?? 8000)
   try {
     const res = await net.fetch(url, {
       method: opts?.method ?? 'GET',
       body: opts?.body,
-      signal: controller.signal,
+      signal: opts?.signal ? AbortSignal.any([opts.signal, controller.signal]) : controller.signal,
       headers: {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
         ...(opts?.headers ?? {})
@@ -38,9 +38,9 @@ async function fetchText(url: string, opts?: { method?: string; body?: string; h
   }
 }
 
-async function fetchZqImpliedRate(symbol: string): Promise<number | undefined> {
+async function fetchZqImpliedRate(symbol: string, signal: AbortSignal): Promise<number | undefined> {
   const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(symbol)}?interval=1d&range=5d`
-  const raw = await fetchText(url, { ms: 6000 })
+  const raw = await fetchText(url, { ms: 6000, signal })
   const json = JSON.parse(raw) as { chart?: { result?: Array<{ meta?: { regularMarketPrice?: number } }> } }
   const price = json.chart?.result?.[0]?.meta?.regularMarketPrice
   if (typeof price === 'number' && Number.isFinite(price) && price > 80 && price < 101) {
@@ -83,6 +83,8 @@ export class FedMacroService {
   state: FedMacroState = initialFedState()
   private cacheFile?: string
   private timer?: NodeJS.Timeout
+  private active = false
+  private job?: AbortController
   private closed = false
 
   constructor(private changed: () => void, dataDir?: string) {
@@ -111,13 +113,23 @@ export class FedMacroService {
     } catch { /* ignore */ }
   }
 
-  start() {
-    void this.refresh()
-    this.timer = setInterval(() => void this.refresh(), REFRESH_MS)
+  setActive(active: boolean) {
+    if (this.closed || active === this.active) return
+    this.active = active
+    clearTimeout(this.timer)
+    if (!active) {
+      this.job?.abort()
+      return
+    }
+    const age = Date.now() - this.state.updatedAt
+    if (age < 0 || age >= REFRESH_MS) void this.refresh()
+    else this.timer = setTimeout(() => void this.refresh(), REFRESH_MS - age)
   }
 
   async refresh() {
     if (this.state.busy || this.closed) return
+    clearTimeout(this.timer)
+    const { signal } = this.job = new AbortController()
     this.state.busy = true
     this.changed()
 
@@ -135,8 +147,8 @@ export class FedMacroService {
       }
 
       const [fomcHtml, h15Html, blsRaw, wscnBatches] = await Promise.all([
-        fetchText('https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm', { ms: 9000 }).catch(() => ''),
-        fetchText('https://www.federalreserve.gov/releases/h15/', { ms: 9000 }).catch(() => ''),
+        fetchText('https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm', { ms: 9000, signal }).catch(() => ''),
+        fetchText('https://www.federalreserve.gov/releases/h15/', { ms: 9000, signal }).catch(() => ''),
         fetchText('https://api.bls.gov/publicAPI/v2/timeseries/data/', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -145,18 +157,18 @@ export class FedMacroService {
             startyear: String(nowYear - 2),
             endyear: String(nowYear)
           }),
-          ms: 9000
+          ms: 9000, signal
         }).catch(() => ''),
         // Run WSCN in modest concurrent chunks so we don't overload socket pool
         (async () => {
           const collected: WscnItem[] = []
           const chunkSize = 8
           for (let i = 0; i < wscnWeeks.length; i += chunkSize) {
-            if (this.closed) break
+            if (signal.aborted) break
             const chunk = wscnWeeks.slice(i, i + chunkSize)
             const res = await Promise.all(chunk.map(async ({ s0, s1 }) => {
               try {
-                const txt = await fetchText(`https://api-one-wscn.awtmt.com/apiv1/finance/macrodatas?start=${s0}&end=${s1}`, { ms: 7000 })
+                const txt = await fetchText(`https://api-one-wscn.awtmt.com/apiv1/finance/macrodatas?start=${s0}&end=${s1}`, { ms: 7000, signal })
                 const parsed = JSON.parse(txt) as { data?: { items?: WscnItem[] } }
                 return parsed.data?.items ?? []
               } catch { return [] as WscnItem[] }
@@ -168,6 +180,7 @@ export class FedMacroService {
       ])
 
       // 2. Parse EFFR & FOMC meetings
+      if (signal.aborted) return
       let effr = this.state.effr
       let targetLow = this.state.targetLow
       let targetHigh = this.state.targetHigh
@@ -193,7 +206,7 @@ export class FedMacroService {
           // Use the month AFTER a late-month meeting or same month for full pricing; ZQ contract for meeting month + next month gives cleaner rate
           const sym = zqSymbolForMonth(m.year, m.month)
           try {
-            const rate = await fetchZqImpliedRate(sym)
+            const rate = await fetchZqImpliedRate(sym, signal)
             if (rate !== undefined) zqMap.set(m.id, rate)
           } catch { /* ignore missing far contract */ }
         }))
@@ -323,7 +336,7 @@ export class FedMacroService {
 
       upcomingEvents.sort((a, b) => a.timestamp - b.timestamp)
 
-      if (!this.closed) {
+      if (!this.closed && !signal.aborted && sources.size) {
         this.state.effr = effr
         this.state.targetLow = targetLow
         this.state.targetHigh = targetHigh
@@ -335,13 +348,18 @@ export class FedMacroService {
         this.saveCache()
       }
     } finally {
+      this.job = undefined
       this.state.busy = false
-      if (!this.closed) this.changed()
+      if (!this.closed) {
+        if (this.active) this.timer = setTimeout(() => void this.refresh(), signal.aborted ? 0 : REFRESH_MS)
+        this.changed()
+      }
     }
   }
 
   stop() {
     this.closed = true
-    clearInterval(this.timer)
+    clearTimeout(this.timer)
+    this.job?.abort()
   }
 }

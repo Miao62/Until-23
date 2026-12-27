@@ -3,7 +3,7 @@ import { AnimatePresence, motion } from 'framer-motion'
 import { Activity, DollarSign, Flame, Landmark, X } from 'lucide-react'
 import { computeMacroInsights, type MacroQuote, type MacroState } from '../shared/macro'
 
-import { RefreshCountdown } from './StudioPages'
+import { RefreshCountdown } from './useClock'
 import { DailyCandles } from './DailyCandles'
 import type { DailyBar } from '../shared/dailyBars'
 
@@ -141,7 +141,7 @@ const YieldCurveCard = memo(function YieldCurveCard({
     </div>
 
     <div className="macro-curve-foot">
-      <span><i className="dot-main" style={{ background: curveColor }} /> 今日实时</span>
+      <span><i className="dot-main" style={{ background: curveColor }} /> 今日快照</span>
       <span><i className="dot-bench" /> 昨日收盘</span>
       <span className="macro-3m10y">3m10y 利差 <b>{spread3m10y !== undefined ? `${spread3m10y > 0 ? '+' : ''}${spread3m10y.toFixed(1)} bp` : '—'}</b></span>
     </div>
@@ -257,7 +257,7 @@ export const MacroView = memo(function MacroView({
           3m10y <b>{insights.spread3m10yBps !== undefined ? `${insights.spread3m10yBps > 0 ? '+' : ''}${insights.spread3m10yBps.toFixed(1)} bp` : '—'}</b>
         </span>
       </div>
-      <span className="mkt-meta">{macro.updatedAt ? '更新于 ' + new Date(macro.updatedAt).toLocaleTimeString('en-GB') : '正在连接宏观源…'}</span>
+      <span className="mkt-meta">{macro.updatedAt ? '快照采集于 ' + new Date(macro.updatedAt).toLocaleTimeString('en-GB') : macro.busy ? '正在连接宏观源…' : '暂未收到报价'}</span>
     </div>
 
     <AnimatePresence initial={false}>

@@ -1,3 +1,6 @@
+import { ProjectExcerpt } from './ProjectTrail'
+import type { FocusTimerState } from '../shared/focus'
+export type { FocusTimerState } from '../shared/focus'
 import { memo, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import { AnimatePresence, motion } from 'framer-motion'
 import {
@@ -17,15 +20,6 @@ export type Dispatch = (command: Command) => Promise<boolean>
 
 const EASE = [0.22, 1, 0.36, 1] as const
 
-export interface FocusTimerState {
-  running: boolean
-  totalSec: number
-  remainingSec: number
-  startedAt: number
-  endAt?: number
-  pausedMs?: number
-  label: string
-}
 
 export function fmtTimer(sec: number) {
   const s = Math.max(0, Math.floor(sec))
@@ -376,7 +370,7 @@ export const ClipPage = memo(function ClipPage({
   addGoal,
   notify,
 }: {
-  studio: Studio
+  studio: Pick<Studio, 'clip' | 'config'>
   send: Dispatch
   addGoal: (text: string) => Promise<void>
   notify: (msg: string) => void
@@ -644,6 +638,15 @@ export const CommandPalette = memo(function CommandPalette({
     }
   }
 
+  const usedSearch = useRef(false)
+  useEffect(() => {
+    if (!open) return
+    return () => {
+      if (usedSearch.current) void send({ type: 'releasePaletteSearch' })
+      usedSearch.current = false
+    }
+  }, [open, send])
+
   // Trigger live Everything/builtin file search when user types >= 2 chars (and not a special prefix command)
   useEffect(() => {
     if (!open) return
@@ -651,13 +654,16 @@ export const CommandPalette = memo(function CommandPalette({
     clearTimeout(searchDebounce.current)
     if (q.length >= 2 && !/^(t\s|\+\s|f\s|focus\s|[?？/]|ai\s|g\s)/i.test(q) && !evaluateQuickCalc(q)) {
       searchDebounce.current = setTimeout(() => {
-        void send({ type: 'searchQuery', query: q, filter: 'all' })
+        if (document.hidden) return
+        usedSearch.current = true
+        void send({ type: 'searchQuery', query: q, filter: 'all', fromPalette: true })
       }, 90)
     }
     return () => clearTimeout(searchDebounce.current)
   }, [open, query, send])
 
   const entries = useMemo<PaletteEntry[]>(() => {
+    if (!open) return []
     const q = query.trim()
     const ql = q.toLowerCase()
     const list: PaletteEntry[] = []
@@ -845,7 +851,7 @@ export const CommandPalette = memo(function CommandPalette({
     }
 
     return list.slice(0, 14)
-  }, [query, studio.market.quotes, studio.config.redUp, studio.clip.items, studio.search, tabList, soundPlaying, hasGemini, aiBusy, copy, onAddGoal, onClose, onGoTab, onOpenWrapup, onStartFocus, onToggleMini, onToggleSound, send])
+  }, [open, query, studio.market.quotes, studio.config.redUp, studio.clip.items, studio.search, tabList, soundPlaying, hasGemini, aiBusy, copy, onAddGoal, onClose, onGoTab, onOpenWrapup, onStartFocus, onToggleMini, onToggleSound, send])
 
   useEffect(() => {
     setIdx(0)
@@ -949,13 +955,16 @@ export const CommandPalette = memo(function CommandPalette({
       </motion.div>
     )}
   </AnimatePresence>
-})
+}, (a, b) => !a.open && !b.open)
 
 /* ================= 4. 23:00 Sunset Daily Wrap-up Card ================= */
 
 export const SunsetWrapup = memo(function SunsetWrapup({
-  settings, day, quotes, portfolio, note, onClose, copy
+  settings, day, quotes, portfolio, note, onClose, copy, hasProjects, onProjects, projectsOpen
 }: {
+  hasProjects: boolean
+  onProjects: () => void
+  projectsOpen: boolean
   settings: Settings
   day?: Day
   quotes: MarketQuote[]
@@ -984,6 +993,7 @@ export const SunsetWrapup = memo(function SunsetWrapup({
         <div><small>今日目标</small><b>{r.doneCount} / {r.goalCount}</b><span>{r.goalCount ? Math.round(r.doneCount / r.goalCount * 100) + '% 达成' : '轻装上阵'}</span></div>
         <div><small>心流专注</small><b>{r.focusMin} 分钟</b><span>{r.sessionCount} 段专注记录</span></div>
       </div>
+      <ProjectExcerpt day={r.key} active={hasProjects} open={onProjects} refreshed={projectsOpen}/>
       <div className="review-fields" role="group" aria-label="选择导出内容">
         {(Object.keys(sections) as Section[]).map(id => <button key={id} aria-pressed={selected.includes(id)}
           disabled={!r.available[id]} title={r.available[id] ? '切换导出内容' : '暂无可用数据'} onClick={() => toggle(id)}>

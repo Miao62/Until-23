@@ -3,6 +3,9 @@ import { contextBridge, ipcRenderer, webUtils } from 'electron'
 import type { Desktop } from '../src/shared/model'
 import type { Update } from '../src/shared/updates'
 const until: Desktop = {
+  focus: command => ipcRenderer.invoke('until:focus', command),
+  project: command => ipcRenderer.invoke('until:project', command),
+  trajectory: (day, span, force) => ipcRenderer.invoke('until:trajectory', day, span, force),
   paperRead: () => ipcRenderer.invoke('until:paper-read'),
   paperSave: book => ipcRenderer.invoke('until:paper-save', book),
   paperTick: () => ipcRenderer.invoke('until:paper-tick'),

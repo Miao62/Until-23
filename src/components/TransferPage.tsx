@@ -1,3 +1,4 @@
+import { usePageVisible } from './useClock'
 import { useState, useMemo, useRef, useCallback, useEffect } from 'react'
 import { ArrowLeftRight, File, FolderOpen, Laptop, LoaderCircle, Plus, RefreshCw, Smartphone, Square, UploadCloud, Wifi, X } from 'lucide-react'
 import { qrPath } from '../shared/qr'
@@ -17,6 +18,7 @@ export function TransferPage() {
   const opening = action === 'renew' || (action === 'start' && remote)
   const [inbox, setInbox] = useState(false)
   const incomingCount = useRef(0)
+  const visible = usePageVisible()
   const seq = useRef(0)
   const run = useCallback(async (action: TransferAction | 'drop', value?: string, files?: File[]) => {
     const isPoll = action === 'status'
@@ -44,12 +46,21 @@ export function TransferPage() {
     data?.direct ? '已直连' : connecting ? '正在连接' : offline ? '连接中断' :
     data?.active ? '传输中' : data?.pairing ? '尝试直连中' :
     data?.online ? (data.remote ? '加密中转' : '手机已连接') : '等待扫码'
-  useEffect(() => { void run('status') }, [run])
   useEffect(() => {
-    if (!opening && (!on || busy)) return
-    const id = window.setInterval(() => void run('status'), opening || connecting ? 400 : 1300)
-    return () => clearInterval(id)
-  }, [on, busy, opening, connecting, run])
+    if (visible) void run('status')
+    // Keep in-flight user operations alive in the tray.
+  }, [run, visible])
+  useEffect(() => {
+    if (!visible || (!opening && (!on || busy))) return
+    let cancelled = false, id: number
+    const poll = async () => {
+      if (cancelled || document.hidden) return
+      await run('status')
+      if (!cancelled) id = window.setTimeout(poll, opening || connecting ? 400 : 1300)
+    }
+    id = window.setTimeout(poll, opening || connecting ? 400 : 1300)
+    return () => { cancelled = true; clearTimeout(id) }
+  }, [on, busy, opening, connecting, run, visible])
   const qr = useMemo(() => data?.address ? qrPath(data.address + '/#' + data.key) : '', [data?.address, data?.key])
   const files = (inbox ? data?.incoming : data?.outgoing) || []
   const selected = data?.networks.includes(ip) ? ip : data?.networks[0]

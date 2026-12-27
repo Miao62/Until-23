@@ -10,7 +10,6 @@ export interface Print {
   close?: number
   period?: Exclude<PaperSession, 'closed'>
   symbol: string
-  name: string
   price: number
   prev: number
   time?: number
@@ -18,7 +17,7 @@ export interface Print {
 }
 export interface Tape {
   quotes: Record<string, Print>
-  names?: Record<string, string>
+  recent?: History
   rates: Rates
   received: number
   session?: PaperSession
@@ -27,33 +26,10 @@ export interface Tape {
   missing: string[]
   cachedFx?: boolean
 }
-export type Point = { time: number; value: number }
+export type Point = { time: number; value: number; open?: number; tradeAt?: number; carried?: boolean }
 export type History = Record<string, Point[]>
 export const PAPER_LIMIT = 80
-
-// Some feeds send only a ticker. Keep the demo labels and common local names
-// available even when the first event is a price-only stream update.
-const localNames = new Map(Object.entries({
-  AAPL: '苹果', NVDA: '英伟达', MSFT: '微软', TSLA: '特斯拉', NFLX: '奈飞',
-  AMZN: '亚马逊', META: 'Meta 平台', GOOGL: '谷歌', GOOG: '谷歌', AMD: '超威半导体',
-  INTC: '英特尔', TSM: '台积电', AVGO: '博通', ORCL: '甲骨文', QCOM: '高通'
-}))
-
-export function paperName(symbol: string, ...values: unknown[]): string {
-  const local = localNames.get(symbol)
-  if (local) return local
-  let fallback = ''
-  for (const value of values) {
-    if (typeof value !== 'string') continue
-    const name = value.trim().replace(/\s+/g, ' ').slice(0, 96)
-    const code = name.toUpperCase().replace(/^US\./, '').replace(/\.US$/, '').replace('-', '.')
-    if (!name || code === symbol || /^(?:美股|N\/A|NULL|UNKNOWN|--?|—)$/i.test(name) ||
-      name.includes('�') || !/\p{L}/u.test(name)) continue
-    if (/\p{Script=Han}/u.test(name)) return name
-    fallback ||= name
-  }
-  return fallback
-}
+export const PAPER_FULL_DAY_LIMIT = 12
 
 // This allocation exists only as a starter. It never reads the ETF book.
 export const exampleBook: PaperAccount = {
@@ -115,9 +91,10 @@ export function valuation(book: PaperAccount, tape: Tape | undefined, base: Port
 
 export type Valuation = ReturnType<typeof valuation>
 
-// Only combine matching minute closes. The bars of different stocks can have gaps.
+// A complete historical valuation can arrive before today's first live
+// quote. Only combine prices available for every symbol at that instant.
 export function intraday(v: Valuation, history: History) {
-  if (!v.rows.length || !v.summary || v.rows.some(row => !history[row.symbol]?.length)) return []
+  if (!v.rows.length || !v.factor || v.rows.some(row => !history[row.symbol]?.length)) return []
   const series = v.rows.map(row => new Map(history[row.symbol].map(p => [p.time, p.value * row.units!])))
   const points: Point[] = []
   for (const time of series[0].keys()) {
@@ -130,6 +107,115 @@ export function intraday(v: Valuation, history: History) {
     if (Number.isFinite(value)) points.push({ time, value })
   }
   return points
+}
+
+// A minute bar is labelled by its start. Its close belongs at the end of
+// the interval. Never replay the unfinished bar over a newer live sample.
+export function priceTrail(bars: Point[], samples: Point[], asOf: number, minutes: 1 | 3 | 5, closed = false) {
+  const minute = 60_000
+  const end = closed && bars.length ? Math.min(asOf, bars[bars.length - 1].time + minute) : asOf
+  const start = end - minutes * minute
+  const live = closed ? [] : samples.filter(p => p.time >= start && p.time <= end)
+  const points: Point[] = []
+  let i = 0
+  for (const bar of bars.slice(-minutes - 2)) {
+    if (bar.time > end || bar.time + minute < start) continue
+    if (!points.length && bar.time >= start && bar.time < (live[0]?.time ?? Infinity) && bar.open != null) {
+      points.push({ time: bar.time, value: bar.open })
+    }
+    const time = bar.time + minute
+    if (time > end) break
+    while (i < live.length && live[i].time < time) points.push(live[i++])
+    // After returning to this page, fill gaps between recorded samples
+    // without replacing live observations at the minute boundary.
+    if (live[i]?.time === time || (i > 0 && time - live[i-1].time < 2000)) continue
+    points.push({ time, value: bar.value })
+  }
+  return points.concat(live.slice(i))
+}
+
+const MINUTE = 60_000
+const LOOKBACK = 3 * MINUTE
+const MAX_CARRY = 15 * MINUTE
+
+// Build the initial chart from the prices available at each instant, then
+// keep the finer local observations. A timestamped last trade may be newer
+// than the last completed minute, especially before and after the bell.
+export function openingTrail(bars: Point[], samples: Point[], now: number, sessionStart: number) {
+  const start = Math.max(now - LOOKBACK, sessionStart)
+  const live = samples.filter(p => p.time >= start && p.time <= now)
+  let anchor: Point | undefined
+  for (const p of samples) {
+    if (p.time >= start) break
+    if (p.time >= sessionStart) anchor = p
+  }
+  const points: Point[] = []
+  let i = 0
+  for (const bar of bars.slice(-6)) {
+    if (bar.time < sessionStart || bar.time > now) continue
+    const close = bar.tradeAt ?? bar.time + MINUTE
+    if (close < start) {
+      if (!anchor || close > anchor.time) anchor = {time:close,value:bar.value}
+      continue
+    }
+    // The open is also useful when the feed skips a minute. Never
+    // invent an order for the high/low or replay a partial close.
+    if (bar.open != null && bar.time < (live[0]?.time ?? Infinity)) {
+      if (bar.time < start && (!anchor || bar.time > anchor.time)) anchor = {time:bar.time,value:bar.open}
+      if (bar.time >= start && bar.time > (points.at(-1)?.time ?? 0)) {
+        points.push({time:bar.time,value:bar.open})
+      }
+    }
+    if (close > now) continue
+    while (i < live.length && live[i].time < close) points.push(live[i++])
+    if (live[i]?.time === close || (i && close - live[i-1].time < 2000)) continue
+    if (close > (points.at(-1)?.time ?? 0)) points.push({time:close,value:bar.value})
+  }
+  while (i < live.length) points.push(live[i++])
+  // Anchor to the last known price, not the first future observation.
+  // Mark it as an estimate, and never carry across sessions.
+  if (anchor && start - anchor.time <= MAX_CARRY && points.length && points[0].time > start) {
+    points.unshift({time:start,value:anchor.value,carried:true})
+  }
+  return points
+}
+
+// Trades need not be simultaneous. Update the portfolio whenever any
+// component changes, but only after every holding has a known price.
+export function openingValue(v: Valuation, trails: History) {
+  const result: Point[] = []
+  if (!v.factor || !v.rows.length) return result
+  const times = new Set<number>()
+  const series = v.rows.map(({symbol,units}) => {
+    const data = trails[symbol] ?? []
+    for (const p of data) times.add(p.time)
+    return {data,units:units!,index:-1}
+  })
+  if (series.some(s => !s.data.length)) return result
+  for (const time of [...times].sort((a,b)=>a-b)) {
+    let value = 0, carried = false
+    for (const s of series) {
+      while (s.index+1 < s.data.length && s.data[s.index+1].time <= time) s.index++
+      const p = s.data[s.index]
+      if (!p) { value = NaN; break }
+      value += p.value * s.units
+      carried ||= !!p.carried || p.time !== time
+    }
+    if (Number.isFinite(value)) result.push({time,value,carried})
+  }
+  return result
+}
+
+// The short view mixes minute closes and second samples. Spacing by
+// timestamp keeps a minute of history from shrinking to a single second.
+export function closestSample(data: Point[], time: number) {
+  let left = 0, right = data.length - 1
+  while (left < right) {
+    const mid = (left + right) >>> 1
+    if (data[mid].time < time) left = mid + 1
+    else right = mid
+  }
+  return left > 0 && time - data[left-1].time < data[left].time - time ? left-1 : left
 }
 
 const eastern = new Intl.DateTimeFormat('en-US', {

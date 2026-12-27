@@ -12,27 +12,21 @@ import {
 } from '../../src/shared/macro'
 
 const ACTIVE_MS = 30_000
-const IDLE_MS = 120_000
 
-async function fetchWithTimeout(url: string, headers: Record<string, string>, ms = 6500): Promise<Response> {
-  const controller = new AbortController()
-  const timer = setTimeout(() => controller.abort(), ms)
-  try {
-    return await net.fetch(url, { signal: controller.signal, headers })
-  } finally {
-    clearTimeout(timer)
-  }
+function fetchWithTimeout(signal: AbortSignal, url: string, headers: Record<string, string>, ms = 6500): Promise<Response> {
+  signal.throwIfAborted()
+  return net.fetch(url, { signal: AbortSignal.any([signal, AbortSignal.timeout(ms)]), headers })
 }
 
-async function fetchCnbcBatch(prevMap: Map<string, MacroQuote>): Promise<Map<MacroIndicatorId, MacroQuote>> {
+async function fetchCnbcBatch(signal: AbortSignal, prevMap: Map<string, MacroQuote>): Promise<Map<MacroIndicatorId, MacroQuote>> {
   const symbols = MACRO_INDICATORS.map(d => d.cnbc).join('|')
   const url = `https://quote.cnbc.com/quote-html-webservice/restQuote/symbolType/symbol?symbols=${encodeURIComponent(symbols)}&requestMethod=itv&noform=1&partnerId=2&fund=1&exthrs=1&output=json`
-  const res = await fetchWithTimeout(url, { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36' }, 6500)
+  const res = await fetchWithTimeout(signal, url, { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36' }, 6500)
   if (!res.ok) throw Error('CNBC HTTP ' + res.status)
   return parseCnbcMacroQuotes(await res.json(), prevMap)
 }
 
-async function fetchYahooSpark(def: MacroIndicatorDef): Promise<{
+async function fetchYahooSpark(signal: AbortSignal, def: MacroIndicatorDef): Promise<{
   price?: number
   prevClose?: number
   open?: number
@@ -44,7 +38,7 @@ async function fetchYahooSpark(def: MacroIndicatorDef): Promise<{
   const range = def.isRate ? '5d' : '1d'
   const interval = def.isRate ? '60m' : '15m'
   const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(def.yahoo)}?interval=${interval}&range=${range}`
-  const res = await fetchWithTimeout(url, { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36' }, 6000)
+  const res = await fetchWithTimeout(signal, url, { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36' }, 6000)
   if (!res.ok) throw Error('Yahoo HTTP ' + res.status)
   const json = (await res.json()) as {
     chart?: {
@@ -82,9 +76,9 @@ async function fetchYahooSpark(def: MacroIndicatorDef): Promise<{
   }
 }
 
-async function fetchSinaMacroFallback(prevMap: Map<string, MacroQuote>): Promise<Map<MacroIndicatorId, MacroQuote>> {
+async function fetchSinaMacroFallback(signal: AbortSignal, prevMap: Map<string, MacroQuote>): Promise<Map<MacroIndicatorId, MacroQuote>> {
   const codes = MACRO_INDICATORS.map(d => d.sina).filter(Boolean).join(',')
-  const res = await fetchWithTimeout(
+  const res = await fetchWithTimeout(signal,
     `https://hq.sinajs.cn/list=${codes}`,
     { 'User-Agent': 'Mozilla/5.0', Referer: 'https://finance.sina.com.cn/' },
     6000
@@ -105,15 +99,16 @@ export class MacroService {
   }
   private timer?: NodeJS.Timeout
   private active = false
+  private job?: AbortController
   private closed = false
   private nextHistory = new Map<string, number>()
 
-  private async refreshHistory(force: boolean) {
+  private async refreshHistory(signal: AbortSignal, force: boolean) {
     const due = MACRO_INDICATORS.filter(d => force || Date.now() >= (this.nextHistory.get(d.id) ?? 0))
     await Promise.all(due.map(async def => {
       const headers = { 'User-Agent': 'Mozilla/5.0', Referer: 'https://www.cnbc.com/' }
       const json = async (url: string) => {
-        const res = await fetchWithTimeout(url, headers)
+        const res = await fetchWithTimeout(signal, url, headers)
         if (!res.ok) throw Error('HTTP ' + res.status)
         return res.json()
       }
@@ -125,7 +120,7 @@ export class MacroService {
           .then(yahooDaily).catch(() => [])
         if (alt.length > rows.length) rows = alt
       }
-      if (this.closed) return
+      if (signal.aborted) return
       const previous = this.state.daily?.[def.id] ?? []
       const fresh = rows.length && (!previous.length || rows[rows.length - 1].day >= previous[previous.length - 1].day)
       const full = fresh && coversSixMonths(rows, false)
@@ -140,8 +135,9 @@ export class MacroService {
   setActive(active: boolean) {
     if (this.active === active) return
     this.active = active
+    if (!active) this.job?.abort()
     this.schedule()
-    if (active && (!this.state.updatedAt || Date.now() - this.state.updatedAt > 20_000)) {
+    if (active && (!this.state.updatedAt || Date.now() < this.state.updatedAt || Date.now() - this.state.updatedAt > 20_000)) {
       void this.refresh(false)
     }
   }
@@ -149,7 +145,12 @@ export class MacroService {
   private schedule() {
     clearTimeout(this.timer)
     if (this.closed) return
-    const ms = this.active ? ACTIVE_MS : IDLE_MS
+    if (!this.active) {
+      this.state.next = 0
+      this.changed()
+      return
+    }
+    const ms = ACTIVE_MS
     this.state.next = Date.now() + ms
     this.timer = setTimeout(() => void this.refresh(false), ms)
     this.changed()
@@ -157,26 +158,28 @@ export class MacroService {
 
   async refresh(manual = true) {
     if (this.state.busy || this.closed) return
+    const { signal } = this.job = new AbortController()
     this.state.busy = true
     this.changed()
 
-    const history = (manual || this.active || !this.state.daily) ? this.refreshHistory(manual) : undefined
+    const history = (manual || this.active || !this.state.daily) ? this.refreshHistory(signal, manual) : undefined
     const prevMap = new Map<string, MacroQuote>(this.state.quotes.map(q => [q.id, q]))
     try {
       // 1. Run CNBC real-time batch (covers ALL 10 including US1Y/US2Y/US3M/US10Y/VIX/VVIX) & Yahoo sparklines in parallel!
       const [cnbcMap, yahooSparks] = await Promise.all([
-        fetchCnbcBatch(prevMap).catch(() => new Map<MacroIndicatorId, MacroQuote>()),
+        fetchCnbcBatch(signal, prevMap).catch(() => new Map<MacroIndicatorId, MacroQuote>()),
         Promise.all(MACRO_INDICATORS.map(async def => {
           if (!def.yahoo) return { id: def.id, data: null }
-          try { return { id: def.id, data: await fetchYahooSpark(def) } }
+          try { return { id: def.id, data: await fetchYahooSpark(signal, def) } }
           catch { return { id: def.id, data: null } }
         }))
       ])
 
+      if (signal.aborted) return
       const yahooMap = new Map(yahooSparks.map(x => [x.id, x.data]))
       const needSina = MACRO_INDICATORS.some(d => d.sina && !cnbcMap.has(d.id) && !yahooMap.get(d.id)?.price)
       const sinaMap = needSina
-        ? await fetchSinaMacroFallback(prevMap).catch(() => new Map<MacroIndicatorId, MacroQuote>())
+        ? await fetchSinaMacroFallback(signal, prevMap).catch(() => new Map<MacroIndicatorId, MacroQuote>())
         : new Map<MacroIndicatorId, MacroQuote>()
 
       const sources = new Set<string>()
@@ -251,20 +254,25 @@ export class MacroService {
         return { ...prev, error: '连接重试中' }
       })
 
-      if (!this.closed) {
+      if (!signal.aborted) {
         this.state.quotes = nextQuotes
-        this.state.updatedAt = now
+        if (sources.size) this.state.updatedAt = now
         this.state.sourceLabel = sources.size ? Array.from(sources).join(' + ') : '连接重试中'
       }
     } finally {
       await history
       this.state.busy = false
-      if (!this.closed) this.schedule()
+      this.job = undefined
+      if (!this.closed) {
+        this.schedule()
+        if (signal.aborted && this.active) void this.refresh(false)
+      }
     }
   }
 
   stop() {
     this.closed = true
+    this.job?.abort()
     clearTimeout(this.timer)
   }
 }

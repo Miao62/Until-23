@@ -3,5 +3,6 @@ out/
 release/
 *.log
 tools/*.exe
+tools/*.node
 .env
 .env.local

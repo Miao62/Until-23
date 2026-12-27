@@ -1,4 +1,4 @@
-import { addParts, collectInsights, weekMs, type Parts, type Sample, type InsightData } from './tokenInsights'
+import { addParts, collectInsights, weekMs, prices, priceId, type Parts, type Sample, type InsightData } from './tokenInsights'
 import { formatCodexPlan } from './parsers'
 
 export type TokenSource = 'agy' | 'codex'
@@ -19,6 +19,11 @@ export interface DailyBreakdown {
 }
 
 export interface SessionLedgerEntry {
+  // Only a consistently observed working directory and matching session
+  // identity qualify for opt-in project attribution. "?" means ambiguous.
+  workspaceProof?: string
+  zone?: string
+  rolloutId?: string
   meter?: Sample[]
   cursor?: {size:number;created:number;tail:string;counts:number[]}
   key: string // `${source}:${id}`
@@ -41,6 +46,7 @@ export interface SessionLedgerEntry {
 }
 
 export interface LifetimeSummary {
+  milestones: ReturnType<typeof personalMilestones>
   totalTokens: number
   agyTokens: number
   codexTokens: number
@@ -114,6 +120,7 @@ export interface RangeStats {
 
 export function emptyLifetime(): LifetimeSummary {
   return {
+    milestones: personalMilestones([], ''),
     totalTokens: 0,
     agyTokens: 0,
     codexTokens: 0,
@@ -360,6 +367,7 @@ export function parseAgyStepMetadata(buf: Uint8Array): ParsedAgyStepMeta {
 type WindowStamp={window_minutes?:number;resets_at?:number;used_percent?:number}
 
 export interface ParsedCodexRollout {
+  uncertainTime?: boolean
   meter: Sample[]
   counts: number[]
   model: string
@@ -387,6 +395,7 @@ export function emptyDailyBreakdown(): DailyBreakdown {
 }
 
 export function parseCodexRolloutJsonl(content: string, fallbackModel = 'codex', fallbackTs = Date.now(), seed?:SessionLedgerEntry): ParsedCodexRollout {
+  let uncertainTime = false
   let currentModel = seed?.model ?? fallbackModel
   let [prevInput=0,prevCached=0,prevOutput=0,prevReasoning=0,prevTotal=0] = seed?.cursor?.counts ?? []
   let totalTokens = seed?.totalTokens ?? 0
@@ -432,6 +441,8 @@ export function parseCodexRolloutJsonl(content: string, fallbackModel = 'codex',
     const curCached = Number(usage.cached_input_tokens) || 0
     const curOutput = Number(usage.output_tokens) || 0
     const curReasoning = Number(usage.reasoning_output_tokens) || 0
+    if (!(curTotal > 0) || [curTotal, curInput, curCached, curOutput, curReasoning]
+      .some(n => !Number.isSafeInteger(n) || n < 0)) continue
 
     // Skip duplicate identical token_count broadcasts
     if (curTotal === prevTotal && curInput === prevInput && curOutput === prevOutput) continue
@@ -469,6 +480,7 @@ export function parseCodexRolloutJsonl(content: string, fallbackModel = 'codex',
     turns += 1
 
     const ts = typeof obj.timestamp === 'string' ? Date.parse(obj.timestamp) : NaN
+    if (!Number.isFinite(ts) || ts > Date.now() + 300_000) uncertainTime = true
     const ms = Number.isFinite(ts) ? ts : fallbackTs
     const dk = localDateKey(ms)
     const hr = localHour(ms)
@@ -481,19 +493,25 @@ export function parseCodexRolloutJsonl(content: string, fallbackModel = 'codex',
     bucket.turns += 1
     bucket.models[currentModel] = (bucket.models[currentModel] || 0) + dTotal
     bucket.hourly[hr] += dTotal
-    addParts(bucket.priced ??= {},currentModel,dFresh,dCachedClamped,dOutput)
+    // Never apply the long tariff to merged deltas or daily aggregates.
+    const last=info?.last_token_usage as Record<string, unknown> | undefined
+    const longId=priceId(currentModel)+':long'
+    const tariff=dInput>272000 && last?.input_tokens===dInput && last?.output_tokens===dOutput &&
+      Object.hasOwn(prices,longId) ? longId : currentModel
+    addParts(bucket.priced ??= {},tariff,dFresh,dCachedClamped,dOutput)
     if(Number.isFinite(ts) && ms>=cutoff){
       const rl = payload.rate_limits as {limit_id?:string;plan_type?:string;primary?:WindowStamp;secondary?:WindowStamp}|undefined
       const week = rl && (!rl.limit_id || rl.limit_id==='codex') ?
         [rl.primary,rl.secondary].find(w=>w?.window_minutes===10080) : undefined
       const reset=Number(week?.resets_at)*1000
       const pct=week?.used_percent
-      meter.push([ms,currentModel,dTotal,dFresh,dCachedClamped,dOutput,Number.isFinite(reset)?reset:0,
+      meter.push([ms,tariff,dTotal,dFresh,dCachedClamped,dOutput,Number.isFinite(reset)?reset:0,
         typeof pct==='number' && pct>=0 && pct<=100 ? pct : null,formatCodexPlan(rl?.plan_type)??''])
     }
   }
 
   return {
+    ...(uncertainTime ? { uncertainTime: true } : {}),
     meter, counts:[prevInput,prevCached,prevOutput,prevReasoning,prevTotal],
     model: currentModel,
     totalTokens,
@@ -538,6 +556,31 @@ export function computeStreaks(sortedUniqueDates: string[], todayKey: string): {
   return { current, longest }
 }
 
+// Compute personal records in the worker without passing any new session identifiers.
+export function personalMilestones(entries:SessionLedgerEntry[], today:string) {
+  const dates=new Set<string>()
+  let tokens=0, resumed=0
+  for(const e of entries){
+    if(e.isAutomated)continue
+    let days=0
+    for(const [date,b] of Object.entries(e.daily)){
+      if(date>today || !(b.total>0))continue
+      dates.add(date)
+      tokens+=b.total
+      days++
+    }
+    if(days>=2)resumed++
+  }
+  const weeks=new Map<string,number>()
+  for(const date of dates){
+    const monday=shiftDateKey(date,-((parseDateKeyToLocalNoon(date).getDay()+6)%7))
+    weeks.set(monday,(weeks.get(monday)??0)+1)
+  }
+  const streak=computeStreaks([...dates].sort(),today)
+  return {tokens,resumed,activeWeeks:[...weeks.values()].filter(n=>n>=3).length,
+    current:streak.current,longest:streak.longest,days:dates.size}
+}
+
 export function aggregateLedger(entries: SessionLedgerEntry[], now = Date.now()): TokenUsageState {
   const todayKey = localDateKey(now)
   const daySourceMap = new Map<string, DailyUsageRecord>()
@@ -578,8 +621,10 @@ export function aggregateLedger(entries: SessionLedgerEntry[], now = Date.now())
       if (entry.isAutomated) rec.autoTokens += b.total
       else rec.mainTokens += b.total
       rec.turns += b.turns
-      if (!rec.sessionKeys.includes(entry.key)) rec.sessionKeys.push(entry.key)
-      if (entry.hasBreakdown && !rec.coveredSessionKeys.includes(entry.key)) {
+      // Duplicate rollout identities have already been collapsed at the
+      // ledger boundary; each entry has at most one bucket per date.
+      rec.sessionKeys.push(entry.key)
+      if (entry.hasBreakdown) {
         rec.coveredSessionKeys.push(entry.key)
       }
       for (const [m, t] of Object.entries(b.models)) {
@@ -645,6 +690,7 @@ export function aggregateLedger(entries: SessionLedgerEntry[], now = Date.now())
     const streaks = computeStreaks(uniqueActiveDates, todayKey)
 
     return {
+      milestones: personalMilestones(filteredEntries,todayKey),
       totalTokens,
       agyTokens,
       codexTokens,

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { exampleBook, intraday, paperName, paperWindow, sessionOpen, stock, validateAccount, valuation, type Tape } from '../src/shared/paperAccount'
+import { exampleBook, intraday, openingTrail, openingValue, closestSample, priceTrail, paperWindow, sessionOpen, stock, validateAccount, valuation, type Tape } from '../src/shared/paperAccount'
 import { PaperService, parseTape } from '../electron/services/paperService'
 import { readPrice } from '../electron/services/paperStream'
 
@@ -12,8 +12,8 @@ const book = {positions}
 const now = Date.parse('2026-12-21T15:30:00Z')
 const tape: Tape = {
   quotes: {
-    AAPL:{symbol:'AAPL',price:120,prev:112,name:'Apple',source:'新浪'},
-    NVDA:{symbol:'NVDA',price:85,prev:89,name:'Nvidia',source:'新浪'}
+    AAPL:{symbol:'AAPL',price:120,prev:112,source:'新浪'},
+    NVDA:{symbol:'NVDA',price:85,prev:89,source:'新浪'}
   }, rates:{usdCny:7.2,hkdCny:0.9},received:now,open:true,missing:[]
 }
 
@@ -298,78 +298,212 @@ test('盘前分钟数据可补报，旧时段价格及未来数据不能覆盖�
   svc.stop()
 })
 
-test('公司名忽略市场名、同名代码和无效值，优先显示中文名称',()=>{
-  assert.equal(paperName('NFLX','NFLX'),'奈飞')
-  assert.equal(paperName('BRK.B','BRK-B',' US.BRK.B ','美股','Berkshire Hathaway'), 'Berkshire Hathaway')
-  assert.equal(paperName('XYZ','xyz.US','N/A',null,123,'�','—'),'')
-  assert.equal(paperName('XYZ','Example Inc.', '  示例公司  '),'示例公司')
-})
-
-test('推送已有价格时可批量补齐名称，备用源不覆盖实时价且不会逐秒查询',async t=>{
-  const calls:string[]=[]
-  const service=new PaperService(dir(t),async url=>{
-    calls.push(url)
-    if(url.includes('gtimg')) return 'v_usCOST="200~开市客~COST~200~198";'
-    return sina('COST',100,99)+'\n'+sina('NFLX',70,69)
-  },{watch:()=>{},stop:()=>{},latest:(id,time)=>({id,time,price:123,prev:120})})
-  service.save({positions:[{symbol:'COST',shares:1},{symbol:'NFLX',shares:2}]})
+test('模拟盘只取行情，推送已有价格时不会为名称再查其他来源',async t=>{
+  const requests:string[]=[]
+  const service=new PaperService(dir(t),async url=>{requests.push(url);return testQuotes},{
+    watch:()=>{},stop:()=>{},latest:(id,time)=>({id,time,price:26,prev:24})
+  })
+  service.save({positions:[{symbol:'XYZ',shares:2}]})
   const first=await service.tick(now)
-  assert.equal(first.quotes.NFLX.name,'奈飞')
-  assert.equal(first.quotes.COST.name,'开市客')
-  assert.equal(first.quotes.COST.price,123)
-  assert.equal(first.quotes.COST.source,'Yahoo')
-  assert.equal(calls.length,2)
-  assert.match(calls[1],/q=usCOST$/)
-  assert.equal((await service.tick(now+1000)).quotes.COST.name,'开市客')
-  assert.equal(calls.length,2)
+  assert.equal(first.quotes.XYZ.price,26)
+  assert.ok(!('name' in first.quotes.XYZ) && !('names' in first))
+  const price=parseTape(sina('AAPL',125,124),[stock('AAPL')],'新浪').quotes.AAPL
+  assert.ok(!('name' in price))
+  await service.tick(now+1000)
+  assert.deepEqual(requests,['https://hq.sinajs.cn/list=fx_susdcny,fx_shkdcny'])
   service.stop()
 })
 
-test('盘前历史元数据可以单独提供公司名，同一股票的代码占位不擦除已有名称',async t=>{
-  const service=new PaperService(dir(t),async url=>{
-    if(url.includes('yahoo'))return JSON.stringify({chart:{result:[{meta:{symbol:'XYZ',shortName:'XYZ',longName:'Example Inc.'}}]}})
-    return sina('XYZ',120,115)
-  })
-  service.save({positions:[{symbol:'XYZ',shares:1}]})
-  await service.history(preAt)
-  const first=await service.tick(preAt)
-  assert.equal(first.quotes.XYZ.name,'Example Inc.')
-  assert.equal((await service.tick(preAt+6000)).quotes.XYZ.name,'Example Inc.')
-  service.save(one)
-  assert.equal((await service.tick(now)).names?.XYZ,undefined)
-  service.stop()
+const bars = Array.from({length:7},(_,i)=>({time:now-(6-i)*60000,open:98+i,value:100+i}))
+const live = [{time:now+15000,value:101},{time:now+16000,value:107}]
+test('三分钟回填使用已完成分钟收价，最新一根让位给秒级采样，实时点按时间显示',()=>{
+  const trail=priceTrail(bars,live,now+16000,3)
+  assert.deepEqual(trail.map(p=>p.time-now),[-120000,-60000,0,15000,16000])
+  assert.deepEqual(trail.map(p=>p.value),[103,104,105,101,107])
+  assert.equal(closestSample(trail,now-50000),1)
+  assert.equal(closestSample(trail,now+15990),4)
+  assert.deepEqual(priceTrail(bars,live,now+16000,1).map(p=>p.value),[105,101,107])
+  assert.deepEqual(priceTrail(bars,live,now+16000,5).map(p=>p.value),[101,102,103,104,105,101,107])
+  assert.deepEqual(priceTrail(bars,live,now+400000,3),[])
 })
 
-test('休市后迟到的公司名可以补齐，价格与成交时间不变',async t=>{
-  const at=Date.parse('2026-12-19T15:00Z')
-  const service=new PaperService(dir(t),async url=>{
-    if(url.includes('yahoo'))return JSON.stringify({chart:{result:[{meta:{symbol:'XYZ',shortName:'Example Corp.'}}]}})
-    return sina('XYZ',90,91)
-  })
-  service.save({positions:[{symbol:'XYZ',shares:5}]})
-  const first=await service.tick(at)
-  await service.history(at)
-  const next=await service.tick(at+1000)
-  assert.equal(next.names?.XYZ,'Example Corp.')
-  assert.equal(next.quotes.XYZ.time,first.quotes.XYZ.time)
-  assert.equal(next.quotes.XYZ.price,90)
-  service.stop()
+test('只给一只股票历史时仍显示这只的走势，不用其他股票补空缺',()=>{
+  const v=valuation(book,tape,'USD')
+  const a=priceTrail(bars,live,now+16000,3)
+  assert.equal(a.length,5)
+  assert.deepEqual(intraday(v,{AAPL:a,NVDA:[]}),[])
+  const b=priceTrail([],live,now+16000,3)
+  assert.deepEqual(intraday(v,{AAPL:a,NVDA:b}).map(p=>p.time),live.map(p=>p.time))
+  const foreign=valuation(book,tape,'HKD')
+  assert.equal(intraday(foreign,{AAPL:a,NVDA:a}).at(-1)?.value,107*11.25*8)
 })
 
-test('代码不匹配的名称不采纳，补名失败不会每秒重试',async t=>{
-  let requests=0
-  const service=new PaperService(dir(t),async url=>{
-    if(url.includes('yahoo'))return JSON.stringify({chart:{result:[{meta:{symbol:'OTHER',shortName:'Wrong name'}}]}})
+test('分钟边界不重复，休市回看最后三分钟，断档不生成虚构点',()=>{
+  const t=priceTrail(bars,[{time:now,value:120}],now,3)
+  assert.deepEqual(t.map(p=>p.value),[102,103,104,120])
+  const closing=priceTrail(bars,[],now+86400000,3,true)
+  assert.deepEqual(closing.map(p=>p.value),[103,104,105,106])
+  const sparse=priceTrail([bars[4]],[],now,3)
+  assert.deepEqual(sparse,[{time:now-120000,value:102},{time:now-60000,value:104}])
+  assert.deepEqual(priceTrail([bars[6]],live,now-1,3),[])
+})
+
+test('切回持仓时用分钟行情补齐离开期间的空缺，秒级采样优先',()=>{
+  const previous=[{time:now-121000,value:170},{time:now-120000,value:171}]
+  const result=priceTrail(bars,[...previous,...live],now+16000,3)
+  assert.deepEqual(result.map(p=>p.value),[170,171,104,105,101,107])
+  assert.ok(result.every((p,i)=>!i || p.time>result[i-1].time))
+})
+
+test('历史行情先到也能绘制完整组合，缺少币种汇率或个股时不能拼凑总值',()=>{
+  const v=valuation(book,undefined,'USD')
+  assert.equal(v.summary,undefined)
+  const h={AAPL:live,NVDA:live}
+  assert.deepEqual(intraday(v,h).map(p=>p.value),[101*11.25,107*11.25])
+  assert.deepEqual(intraday(valuation(book,undefined,'CNY'),h),[])
+  assert.deepEqual(intraday(v,{AAPL:live}),[])
+})
+
+function chartData(symbol:string) {
+  const prices=bars.map(b=>b.value)
+  return JSON.stringify({chart:{result:[{meta:{symbol,regularMarketPrice:120},timestamp:bars.map(b=>b.time/1000),
+    indicators:{quote:[{open:prices,high:prices,low:prices,close:prices}]}}]}})
+}
+
+test('分钟回填和实时报价并发，较慢的个股不阻塞已就绪股票，查询复用且校验代码',async t=>{
+  let resolve!:(s:string)=>void,requests=0
+  const late=new Promise<string>(done=>{resolve=done})
+  const svc=new PaperService(dir(t),async url=>{
+    if(!url.includes('finance.yahoo'))return testQuotes
     requests++
-    return ''
-  },{watch:()=>{},stop:()=>{},latest:(id,time)=>({id,time,price:25,prev:22})})
-  service.save({positions:[{symbol:'XYZ',shares:5}]})
-  await service.history(now)
-  for(let i=0;i<8;i++){
-    const tape=await service.tick(now+i*1000)
-    assert.equal(tape.names?.XYZ,undefined)
-    assert.equal(tape.quotes.XYZ.price,25)
-  }
+    return url.includes('AAPL') ? chartData('AAPL') : late
+  })
+  svc.save(book)
+  const pending=svc.history(now)
+  assert.equal(svc.history(now+1000),pending)
+  await new Promise<void>(done=>setImmediate(done))
+  const first=await svc.tick(now)
+  assert.equal(first.recent?.AAPL.length,7)
+  assert.deepEqual(Object.keys(first.recent!),['AAPL'])
+  assert.equal(first.quotes.AAPL.price,120)
+  resolve(chartData('MSFT'))
+  const data=await pending
+  assert.deepEqual(Object.keys(data),['AAPL'])
   assert.equal(requests,2)
+  assert.equal((await svc.tick(now+1000)).recent,undefined)
+  svc.stop()
+})
+
+test('超过十二只持仓也可预载最近行情，并发上限为三，不在后台持续抓整日数据',async t=>{
+  let active=0,peak=0,count=0
+  const svc=new PaperService(dir(t),async url=>{
+    active++;peak=Math.max(peak,active);count++
+    const path=new URL(url)
+    assert.equal(path.searchParams.get('interval'),'1m')
+    assert.ok(Number(path.searchParams.get('period1'))<=now/1000-300)
+    assert.equal(Number(path.searchParams.get('period2')),now/1000)
+    await new Promise<void>(done=>setImmediate(done))
+    active--
+    return chartData(path.pathname.split('/').at(-1)!)
+  })
+  svc.save({positions:Array.from({length:15},(_,i)=>({symbol:'TEST'+String.fromCharCode(65+i),shares:1}))})
+  const data=await svc.history(now)
+  assert.equal(Object.keys(data).length,15)
+  assert.equal(peak,3)
+  await svc.history(now+61000)
+  assert.equal(count,15)
+  svc.stop()
+})
+
+test('编辑持仓时中断旧分钟请求，迟到结果不污染新账户',async t=>{
+  let resolve!:(s:string)=>void
+  const late=new Promise<string>(done=>{resolve=done})
+  const svc=new PaperService(dir(t),async url=>url.includes('AAPL')?late:chartData('NVDA'))
+  svc.save(one)
+  const pending=svc.history(now)
+  svc.save({positions:[positions[1]]})
+  const fresh=await svc.history(now)
+  resolve(chartData('AAPL'))
+  assert.deepEqual(await pending,{})
+  assert.deepEqual(Object.keys(fresh),['NVDA'])
+  assert.equal(await svc.history(now+1000),fresh)
+  svc.stop()
+})
+
+test('五只股票分钟线错开，第一屏五条个股与组合都能按当时价格回算',()=>{
+  const at=now+16000, start=at-180000, session=paperWindow(at).start
+  const symbols=['AAPL','MSFT','TSLA','NVDA','NFLX']
+  const account={positions:symbols.map(symbol=>({symbol,shares:2}))}
+  const trails=Object.fromEntries(symbols.map((symbol,i)=>{
+    const history=[{time:now-600000,value:100+i},
+      {time:now-180000+i%3*60000, value:110+i}]
+    return [symbol,openingTrail(history,[{time:at,value:120+i}],at,session)]
+  }))
+  for(const data of Object.values(trails)) {
+    assert.equal(data[0].time,start)
+    assert.equal(data.at(-1)?.time,at)
+    assert.ok(data.every((p,i)=>!i || p.time>data[i-1].time))
+    assert.equal(new Set(data.map(p=>p.value)).size,3)
+  }
+  const values=openingValue(valuation(account,tape,'USD'),trails)
+  assert.deepEqual(values.map(p=>p.value),[1020,1060,1100,1120,1220])
+  assert.deepEqual(values.map(p=>p.carried),[true,true,true,true,false])
+  assert.equal(openingValue(valuation(account,tape,'HKD'),trails)[0].value,8160)
+  assert.deepEqual(openingValue(valuation(account,tape,'USD'),{...trails,NFLX:[]}),[])
+})
+
+test('回算不能偷看未来、跨盘或无限沿用旧价格，只有同价成交时保持原值',()=>{
+  const v=valuation(book,tape,'USD')
+  const live=[{time:now,value:10}]
+  const data=openingTrail([{time:now-1800000,value:1},{time:now+60000,value:999}],live,now,now-3600000)
+  assert.deepEqual(data,live)
+  assert.deepEqual(openingTrail([{time:now-300000,value:8}],live,now,now-180000),live)
+  const flat=openingTrail([{time:now-240000,value:10}],live,now,now-3600000)
+  assert.equal(new Set(flat.map(p=>p.value)).size,1)
+  const chart=openingValue(v,{AAPL:flat,NVDA:live})
+  assert.deepEqual(chart,[{time:now,value:112.5,carried:false}])
+  assert.deepEqual(openingValue(valuation(book,undefined,'HKD'),{AAPL:flat,NVDA:flat}),[])
+})
+
+test('历史迟到时保留当分钟的准确成交时间，并使用真实秒级报价续接',async t=>{
+  const at=now+45000, session=paperWindow(at).start
+  const service=new PaperService(dir(t),async url=>{
+    if(url.includes('query1.')) throw Error('主接口不可用')
+    const raw=JSON.parse(chartData('AAPL'))
+    const stamps=raw.chart.result[0].timestamp
+    stamps[stamps.length-1]=now/1000+12
+    return JSON.stringify(raw)
+  })
+  service.save(one)
+  const history=await service.history(at)
+  assert.equal(history.AAPL.at(-1)?.tradeAt,now+12000)
+  const data=openingTrail(history.AAPL,[{time:now+12000,value:133},{time:at,value:140}],at,session)
+  assert.deepEqual(data.slice(-2),[{time:now+12000,value:133},{time:at,value:140}])
+  assert.ok(data.every((p,i)=>!i || p.time>data[i-1].time))
+  assert.equal(openingTrail(history.AAPL,[],at,session).at(-1)?.time,now+12000)
   service.stop()
+})
+
+test('系统时钟回拨后模拟盘抛弃未来行情，在同一交易时段重新定价',async t=>{
+  const path=dir(t)
+  let calls=0
+  const service=new PaperService(path,async()=>{
+    calls++
+    return calls===1 ? testQuotes : sina('AAPL',99,101,'2026-12-21 23:20:00')
+  })
+  service.save({positions:[positions[0]]})
+  assert.equal((await service.tick(now)).quotes.AAPL.price,120)
+  const next=await service.tick(now-600000)
+  assert.equal(calls,2)
+  assert.equal(next.quotes.AAPL.price,99)
+  assert.equal(next.quotes.AAPL.time,now-600000)
+  service.stop()
+})
+
+test('直接提交持仓也不能覆盖无法读取的原始模拟盘',t=>{
+  const path=dir(t),file=join(path,'paper-account.json')
+  writeFileSync(file,'{"positions":[')
+  const service=new PaperService(path,async()=>'')
+  assert.throws(()=>service.save(book),/原文件/)
+  assert.equal(readFileSync(file,'utf8'),'{"positions":[')
 })

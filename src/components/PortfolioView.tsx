@@ -243,7 +243,12 @@ export const PortfolioView = memo(function PortfolioView({
   const summary = useMemo(() => evaluatePortfolio(portfolio), [portfolio])
   const selected = summary.rows.find(row => row.holding.id === selectedId)
   const unpriced = summary.rows.filter(r => !Number.isFinite(r.quote?.price)).length
-  const cached = summary.rows.filter(r => r.quote?.error && Number.isFinite(r.quote?.price)).length
+  const asOf = Date.now()
+  const cachedFx = !portfolio.fxAsOf || portfolio.fxAsOf > asOf + 5000 || asOf - portfolio.fxAsOf > 90000
+  const cached = summary.rows.filter(r => r.quote && Number.isFinite(r.quote.price) &&
+    (r.quote.error || !r.quote.at || asOf - r.quote.at > 90000 || r.quote.at > asOf + 5000)).length
+  const reference = summary.rows.some(r => r.quote && Number.isFinite(r.quote.price) &&
+    (!r.quote.tickAt || r.quote.tickAt > asOf + 5000 || asOf - r.quote.tickAt > 90000))
   const hide = portfolio.hideMoney
   const baseCur = portfolio.baseCurrency
 
@@ -438,7 +443,7 @@ export const PortfolioView = memo(function PortfolioView({
           <section className="etf-summary-card">
             <div className="etf-kpi-top">
               <div>
-                <small>正股总市值 ({baseCur}){unpriced || cached ? ' · 含估算或缓存' : ''}</small>
+                <small>正股总市值 ({baseCur}){unpriced || cached ? ' · 含估算或缓存' : reference ? ' · 参考价' : ''}</small>
                 <strong className="etf-total-val">{fmtMoney(summary.totalMarketValue, baseCur, hide)}</strong>
               </div>
               <div className="etf-kpi-pills">
@@ -525,7 +530,7 @@ export const PortfolioView = memo(function PortfolioView({
                   <DailyCandles bars={r.quote?.daily ?? (portfolio.busy ? undefined : [])} redUp={redUp} decimals={r.price < 10 ? 3 : 2} compact />
                 </button>
 
-                <div className="etf-col-price r">
+                <div className="etf-col-price r" title={r.quote?.tickAt ? '行情时间 ' + new Date(r.quote.tickAt).toLocaleString('zh-CN') : '缺少成交时间，仅供参考'}>
                   <b>{Number.isFinite(r.quote?.price) ? currencySign(r.holding.currency) + r.price.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: r.price < 10 ? 3 : 2 }) : '—'}</b>
                   <small className={dayTone}>{!Number.isFinite(r.quote?.price) ? '按成本估算' : r.quote?.error || fmtPct(r.dayPnlPct)}</small>
                 </div>
@@ -555,8 +560,8 @@ export const PortfolioView = memo(function PortfolioView({
         </motion.section>
 
         <div className="page-foot">
-          <span>可直接拖拽 moomoo CSV 文件到页面覆盖更新 · 汇率参考 1 USD = {portfolio.fx.usdCny} CNY</span>
-          <span>{portfolio.busy ? '正在同步成分股与历史曲线…' : unpriced || cached ? '缺价 ' + unpriced + ' 只 · 缓存 ' + cached + ' 只' : portfolio.updatedAt ? '全部更新于 ' + new Date(portfolio.updatedAt).toLocaleTimeString('en-GB') : '等待同步'}</span>
+          <span>可直接拖拽 moomoo CSV 文件到页面覆盖更新 · {cachedFx ? '参考汇率（缓存或预设）' : '汇率参考'} 1 USD = {portfolio.fx.usdCny} CNY</span>
+          <span>{portfolio.busy ? '正在同步成分股与历史曲线…' : unpriced || cached ? '缺价 ' + unpriced + ' 只 · 缓存 ' + cached + ' 只' : portfolio.updatedAt ? (reference ? '参考报价 · 采集于 ' : '采集于 ') + new Date(portfolio.updatedAt).toLocaleTimeString('en-GB') : '等待同步'}</span>
         </div>
       </>
     )}

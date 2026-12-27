@@ -1,3 +1,4 @@
+import { quoteLabel } from './quoteQuality'
 import type { Day, Settings } from './model'
 import type { MarketQuote, PortfolioState } from './studio'
 import { clock, dayKey, timing } from './time'
@@ -41,11 +42,15 @@ export function captureReview(now: number, settings: Settings, day: Day | undefi
       lines.push('', '## 行情快照')
       for (const q of market) {
         const price = q.price!.toLocaleString('en-US', { minimumFractionDigits: q.decimals, maximumFractionDigits: q.decimals })
-        lines.push('- ' + q.name + '：' + price + (q.changePct === undefined ? '' : '（' + percent(q.changePct) + '）'))
+        const status = quoteLabel(q, now)
+        lines.push('- ' + q.name + '：' + price + (q.changePct === undefined ? '' : '（' + percent(q.changePct) + '）') +
+          (status ? ' · ' + status : '') + (q.tickAt ? ' · ' + new Date(q.tickAt).toLocaleString('zh-CN') : ''))
       }
     }
     if (selected.includes('portfolio') && etf) {
-      lines.push('', '## ' + portfolio!.fundName, '- 今日涨跌：' + percent(etf.dayPnlPct) + ' · 累计浮盈：' + percent(etf.totalPnlPct) + '（共 ' + etf.rows.length + ' 只）')
+      const cached = etf.rows.some(row => row.quote?.error || !row.quote?.tickAt ||
+        now - row.quote.tickAt > 90_000 || row.quote.tickAt > now + 5000)
+      lines.push('', '## ' + portfolio!.fundName + (cached ? '（含缓存或参考价）' : ''), '- 今日涨跌：' + percent(etf.dayPnlPct) + ' · 累计浮盈：' + percent(etf.totalPnlPct) + '（共 ' + etf.rows.length + ' 只）')
     }
     if (selected.includes('note') && available.note) lines.push('', '## 灵感摘录', note.trim())
     if (tomorrow.trim()) lines.push('', '## 明日第一件事', tomorrow.trim())
